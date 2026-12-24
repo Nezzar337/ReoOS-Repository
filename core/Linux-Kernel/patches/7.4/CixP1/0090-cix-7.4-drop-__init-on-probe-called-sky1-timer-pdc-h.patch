@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ReoOS <build@local>
+Date: Thu, 24 Dec 2026 11:27:22 +0100
+Subject: [PATCH] cix(7.4): drop __init on probe-called sky1 timer/pdc helpers
+
+---
+ drivers/clocksource/timer-sky1-gpt.c | 4 ++--
+ drivers/irqchip/irq-sky1-pdc.c       | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/clocksource/timer-sky1-gpt.c b/drivers/clocksource/timer-sky1-gpt.c
+index 379954704..a134cc428 100644
+--- a/drivers/clocksource/timer-sky1-gpt.c
++++ b/drivers/clocksource/timer-sky1-gpt.c
+@@ -165,7 +165,7 @@ static struct clocksource clocksource_gpt = {
+ 	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
+ };
+ 
+-static int __init sky1_clocksource_init(struct sky1_timer *sky1tm)
++static int sky1_clocksource_init(struct sky1_timer *sky1tm)
+ {
+ 	unsigned int c = clk_get_rate(sky1tm->tclk);
+ 	void __iomem *reg = sky1tm->base + FREE_CNT;
+@@ -279,7 +279,7 @@ static irqreturn_t sky1_timer_interrupt(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static int __init sky1_clockevent_init(struct sky1_timer *sky1tm)
++static int sky1_clockevent_init(struct sky1_timer *sky1tm)
+ {
+ 	struct clock_event_device *ced = &sky1tm->ced;
+ 
+diff --git a/drivers/irqchip/irq-sky1-pdc.c b/drivers/irqchip/irq-sky1-pdc.c
+index f041e81b5..c0432e2af 100644
+--- a/drivers/irqchip/irq-sky1-pdc.c
++++ b/drivers/irqchip/irq-sky1-pdc.c
+@@ -206,7 +206,7 @@ static int __init sky1_pdc_irqchip_init(struct device_node *node,
+ }
+ 
+ #ifdef CONFIG_ACPI
+-static int __init sky1_acpi_pdc_irqchip_init(struct platform_device *pdev)
++static int sky1_acpi_pdc_irqchip_init(struct platform_device *pdev)
+ {
+ 	struct irq_domain *domain;
+ 	struct pdcv1_irqchip_data *cd;

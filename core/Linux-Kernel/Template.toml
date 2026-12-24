@@ -1,0 +1,74 @@
+ReoAPI = 2
+
+[Package]
+Name = "Linux-Kernel"
+Vendor = "The Linux Foundation"
+Version = "{Version}"
+Slot = "{Series}"
+License = "GPL-2.0-only"
+Description = "In-House Linux Kernel Build for ReoOS"
+Homepage = "https://www.kernel.org/"
+PURL = "pkg:generic/linux"
+Provides = ["Kernel"]
+Targets = ["CixP1", "Zenv2"]
+
+[Source]
+URL = "https://cdn.kernel.org/pub/linux/kernel/v{Major}.x/linux-{Version}.tar.xz"
+Hash = "blake3:<pending>"
+
+# Pin companion configs/patches by tag or commit SHA in ReoOS-Repository:
+# [[Source.Extra]]
+# URL = "https://github.com/Nezzar337/ReoOS-Repository/archive/refs/tags/kernel-{Version}-r1.tar.gz"
+# PlaceAt = "reo-kernel"
+# Extract = true
+# Hash = "blake3:<pending>"
+# Targets = ["CixP1"]
+
+[Update]
+Delay = 7
+BypassDelayOnSecurity = true
+
+[Update.Watch]
+Primary = "anitya"
+AnityaID = 389835
+
+[Security]
+EUVDVendor = "Linux"
+EUVDProduct = "Linux"
+
+[Dependencies]
+Build = [
+    "make", "clang", "lld", "llvm",
+    "rustc", "rust-src", "rust-bindgen",
+    "flex", "bison", "bc", "perl", "python",
+    "libelf", "pahole", "openssl",
+    "cpio", "tar", "xz", "zstd", "kmod",
+]
+Runtime = ["kmod", "Initramfs-Generator"]
+
+[Dependencies.Optional]
+Firmware-Linux = ["Linux-Firmware"]
+Firmware-Cix = ["Firmware-Cix"]
+
+[Build]
+Builder = "make"
+Compiler = "clang"
+ConfigTarget = "defconfig"
+# ConfigFragments = ["reo-kernel/configs/common.config", "reo-kernel/configs/{TargetID}.config"]
+# Patches = ["reo-kernel/patches-{TargetID}"]
+
+[Install]
+# Owned under /usr/lib/modules/<kver>/; kernel-install / dracut / booster handles /boot.
+[[Install.Entry]]
+Type = "Directory"
+BuildOutput = "staged/usr/lib/modules/{KernelRelease}"
+Destination = "/usr/lib/modules/{KernelRelease}"
+
+[[Install.Entry]]
+Type = "File"
+BuildOutput = "{KernelImage}"
+Destination = "/usr/lib/modules/{KernelRelease}/vmlinuz"
+
+[Debug]
+Symbols = "none"
+Strip = true # maps to INSTALL_MOD_STRIP=1 inside build_kbuild()

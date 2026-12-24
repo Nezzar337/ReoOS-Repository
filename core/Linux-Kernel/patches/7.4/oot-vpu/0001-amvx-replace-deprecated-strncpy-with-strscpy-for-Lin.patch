@@ -1,0 +1,25 @@
+From 88504afba857e84f4a3ceeacdb13b8a170f2389f Mon Sep 17 00:00:00 2001
+From: ReoOS <build@local>
+Date: Thu, 24 Dec 2026 11:56:31 +0100
+Subject: [PATCH] amvx: replace deprecated strncpy with strscpy for Linux 7.4
+
+---
+ driver/if/v4l2/mvx_ext_v4l2.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/driver/if/v4l2/mvx_ext_v4l2.c b/driver/if/v4l2/mvx_ext_v4l2.c
+index b66b07a..b94c9b8 100755
+--- a/driver/if/v4l2/mvx_ext_v4l2.c
++++ b/driver/if/v4l2/mvx_ext_v4l2.c
+@@ -122,7 +122,7 @@ static int mvx_ext_if_register_device(struct mvx_ext_if *ext,
+                 V4L2_CAP_VIDEO_M2M_MPLANE |
+                 V4L2_CAP_EXT_PIX_FORMAT |
+                 V4L2_CAP_STREAMING;
+-    strncpy(ext->vdev.name, name, sizeof(ext->vdev.name));
++    strscpy(ext->vdev.name, name, sizeof(ext->vdev.name));
+ 
+     video_set_drvdata(&ext->vdev, ext);
+ 
+-- 
+2.98.0
+

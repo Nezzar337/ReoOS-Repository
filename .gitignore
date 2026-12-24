@@ -1,0 +1,10 @@
+# Compiled packages, catalogs, caches, and upstream tarballs
+*.reopkg
+*.reorepo
+*.tar.*
+*.tgz
+*.zip
+*.log
+*.secret
+.reo/
+target/

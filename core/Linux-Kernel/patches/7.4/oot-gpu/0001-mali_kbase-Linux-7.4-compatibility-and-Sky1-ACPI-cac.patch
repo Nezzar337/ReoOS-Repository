@@ -1,0 +1,259 @@
+From 7f9101b80b8f1c1514f0fb1c3ccb0de221de4ce9 Mon Sep 17 00:00:00 2001
+From: ReoOS <build@local>
+Date: Thu, 24 Dec 2026 12:03:16 +0100
+Subject: [PATCH] mali_kbase: Linux 7.4 compatibility and Sky1 ACPI/cache-clean
+ fixes
+
+---
+ .../midgard/backend/gpu/mali_kbase_devfreq.c  | 24 +++------
+ .../arm/midgard/device/mali_kbase_device_hw.c | 18 +++++--
+ drivers/gpu/arm/midgard/mali_kbase_mem.h      |  3 ++
+ .../gpu/arm/midgard/mali_kbase_mem_linux.c    | 14 +++++
+ .../platform/sky1/mali_kbase_config_sky1.c    | 52 ++++---------------
+ include/linux/version_compat_defs.h           | 13 +++++
+ 6 files changed, 61 insertions(+), 63 deletions(-)
+
+diff --git a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c
+index 3c01864..5c43a72 100755
+--- a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c
++++ b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c
+@@ -777,34 +777,22 @@ int kbase_devfreq_init(struct kbase_device *kbdev)
+ 	*/
+ #if IS_ENABLED(CONFIG_CIX_SCMI_ENERGY_MODEL)
+ 	err = cix_scmi_register_em(kbdev->dev);
+-	if(err) {
+-		dev_err(kbdev->dev, "Failed to register Energy Model (%d)", err);
+-		goto cooling_reg_failed;
+-	}
++	if (err)
++		dev_warn(kbdev->dev, "Failed to register Energy Model (%d), continuing without EM\n", err);
+ #endif /* CONFIG_CIX_SCMI_ENERGY_MODEL */
+ 
+ 	kbdev->devfreq_cooling = of_devfreq_cooling_register_power(
+ 		kbdev->dev->of_node, kbdev->devfreq, &kbase_ipa_power_model_ops);
+ 	if (IS_ERR_OR_NULL(kbdev->devfreq_cooling)) {
+-		err = PTR_ERR_OR_ZERO(kbdev->devfreq_cooling);
+-		dev_err(kbdev->dev, "Failed to register cooling device (%d)", err);
+-		err = err == 0 ? -ENODEV : err;
+-		goto cooling_reg_failed;
++		dev_warn(kbdev->dev,
++			 "Failed to register cooling device (%d), devfreq runs without thermal throttling\n",
++			 PTR_ERR_OR_ZERO(kbdev->devfreq_cooling));
++		kbdev->devfreq_cooling = NULL;
+ 	}
+ #endif /* CONFIG_DEVFREQ_THERMAL */
+ 
+ 	return 0;
+ 
+-#if IS_ENABLED(CONFIG_DEVFREQ_THERMAL)
+-cooling_reg_failed:
+-#if IS_ENABLED(CONFIG_CIX_SCMI_ENERGY_MODEL)
+-	if (kbdev->dev->em_pd)
+-		em_dev_unregister_perf_domain(kbdev->dev);
+-#endif /* CONFIG_CIX_SCMI_ENERGY_MODEL */
+-
+-	devfreq_unregister_opp_notifier(kbdev->dev, kbdev->devfreq);
+-#endif /* CONFIG_DEVFREQ_THERMAL */
+-
+ opp_notifier_failed:
+ 	kbase_devfreq_work_term(kbdev);
+ 
+diff --git a/drivers/gpu/arm/midgard/device/mali_kbase_device_hw.c b/drivers/gpu/arm/midgard/device/mali_kbase_device_hw.c
+index bc67333..9440d33 100755
+--- a/drivers/gpu/arm/midgard/device/mali_kbase_device_hw.c
++++ b/drivers/gpu/arm/midgard/device/mali_kbase_device_hw.c
+@@ -295,10 +295,20 @@ static inline bool get_cache_clean_flag(struct kbase_device *kbdev)
+ 
+ void kbase_gpu_wait_cache_clean(struct kbase_device *kbdev)
+ {
+-	while (get_cache_clean_flag(kbdev)) {
+-		if (wait_event_interruptible(kbdev->cache_clean_wait,
+-					     !kbdev->cache_clean_in_progress))
+-			dev_warn(kbdev->dev, "Wait for cache clean is interrupted");
++	long remaining = msecs_to_jiffies(2000);
++
++	while (remaining && get_cache_clean_flag(kbdev)) {
++		remaining = wait_event_timeout(kbdev->cache_clean_wait,
++					       !kbdev->cache_clean_in_progress,
++					       remaining);
++	}
++
++	if (!remaining) {
++		dev_err(kbdev->dev,
++			"Cache clean timed out (2s). Triggering GPU reset to recover.");
++
++		if (kbase_prepare_to_reset_gpu(kbdev, RESET_FLAGS_HWC_UNRECOVERABLE_ERROR))
++			kbase_reset_gpu(kbdev);
+ 	}
+ }
+ 
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_mem.h b/drivers/gpu/arm/midgard/mali_kbase_mem.h
+index 4e5cc39..73d6054 100755
+--- a/drivers/gpu/arm/midgard/mali_kbase_mem.h
++++ b/drivers/gpu/arm/midgard/mali_kbase_mem.h
+@@ -1802,6 +1802,9 @@ static inline dma_addr_t kbase_dma_addr_as_priv(struct page *p)
+ 
+ static inline void kbase_clear_dma_addr_as_priv(struct page *p)
+ {
++#if (KERNEL_VERSION(7, 4, 0) <= LINUX_VERSION_CODE)
++	set_page_private(p, 0);
++#endif
+ 	ClearPagePrivate(p);
+ }
+ 
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_mem_linux.c b/drivers/gpu/arm/midgard/mali_kbase_mem_linux.c
+index 5f594cd..5b85cce 100755
+--- a/drivers/gpu/arm/midgard/mali_kbase_mem_linux.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_mem_linux.c
+@@ -32,6 +32,7 @@
+ #include <linux/version.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/dma-buf.h>
++#include <linux/iommu.h>
+ #include <linux/shrinker.h>
+ #include <linux/cache.h>
+ #include <linux/memory_group_manager.h>
+@@ -1494,6 +1495,19 @@ static struct kbase_va_region *kbase_mem_from_umm(struct kbase_context *kctx, in
+ 		*flags |= BASE_MEM_CACHED_CPU;
+ 	}
+ 
++	/*
++	 * Sky1: Without IOMMU/SMMU, GPU L2 cached writes to imported
++	 * DMA-BUFs are invisible to non-snooping DMA masters (e.g. DPU).
++	 * Force non-cacheable GPU access so writes go directly to DRAM.
++	 */
++	if (!device_iommu_mapped(kctx->kbdev->dev)) {
++		*flags |= BASE_MEM_UNCACHED_GPU;
++		*flags &= ~BASE_MEM_CACHED_CPU;
++		dev_dbg(kctx->kbdev->dev,
++			"sky1: DMA-BUF import NC for no-IOMMU, flags=0x%llx size=%zu\n",
++			(unsigned long long)*flags, dma_buf->size);
++	}
++
+ 	if (*flags & BASE_MEM_IMPORT_SHARED)
+ 		shared_zone = true;
+ 
+diff --git a/drivers/gpu/arm/midgard/platform/sky1/mali_kbase_config_sky1.c b/drivers/gpu/arm/midgard/platform/sky1/mali_kbase_config_sky1.c
+index f268720..2b81202 100755
+--- a/drivers/gpu/arm/midgard/platform/sky1/mali_kbase_config_sky1.c
++++ b/drivers/gpu/arm/midgard/platform/sky1/mali_kbase_config_sky1.c
+@@ -29,16 +29,6 @@ struct kbase_platform_config *kbase_get_platform_config(void)
+ 	return &dummy_platform_config;
+ }
+ 
+-#define to_gpu_scmi_pd(pd) container_of(pd, struct gpu_scmi_perf_domain, genpd)
+-
+-struct gpu_scmi_perf_domain {
+-    struct generic_pm_domain genpd;
+-    const struct scmi_perf_proto_ops *perf_ops;
+-    const struct scmi_protocol_handle *ph;
+-    const struct scmi_perf_domain_info *info;
+-    u32 domain_id;
+-};
+-
+ #ifndef CONFIG_OF
+ int kbase_platform_register(void)
+ {
+@@ -193,9 +183,11 @@ static int sky1_gpu_detach_pd(struct kbase_device *kbdev)
+ 	dev_info(kbdev->dev, "%s\n", __func__);
+ 
+ #ifdef CONFIG_MALI_DEVFREQ
+-	dev_pm_domain_detach(kbdev->sky1_perf_dev, true);
++	if (!IS_ERR_OR_NULL(kbdev->sky1_perf_dev))
++		dev_pm_domain_detach(kbdev->sky1_perf_dev, true);
+ #endif
+-	dev_pm_domain_detach(kbdev->sky1_power_dev, true);
++	if (!has_acpi_companion(kbdev->dev) && !IS_ERR_OR_NULL(kbdev->sky1_power_dev))
++		dev_pm_domain_detach(kbdev->sky1_power_dev, true);
+ 
+ 	return 0;
+ }
+@@ -290,6 +282,9 @@ static void sky1_power_model_work_handler(struct work_struct *work)
+ 	u32 power;
+ 	u32 static_power = get_sky1_static_power(kbdev);
+ 
++	if (!kbdev->ipa.configured_model)
++		return;
++
+ 	mutex_lock(&kbdev->ipa.lock);
+ 	kbase_get_real_power_locked(kbdev, &power, kbdev->current_nominal_freq,
+ 						(kbdev->current_voltages[0] / 1000));
+@@ -319,7 +314,7 @@ static int kbase_platform_sky1_late_init(struct kbase_device *kbdev)
+ #endif
+ 	kbdev->sky1_power_timer_initialized = true;
+ 
+-	if(enable_sky1_power_model) {
++	if (enable_sky1_power_model && kbdev->devfreq) {
+ 		hrtimer_start(&kbdev->sky1_power_timer,
+ 			HR_TIMER_DELAY_MSEC(PM_POWER_MODEL_SAMPLE_INTERVAL_MS), HRTIMER_MODE_REL);
+ 	}
+@@ -358,29 +353,6 @@ void kbase_enable_ls_mem_counter(struct kbase_device *kbdev)
+ }
+ 
+ #ifdef CONFIG_MALI_DEVFREQ
+-static int gpu_scmi_device_opp_table_parse(struct device *dev)
+-{
+-    struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
+-    struct gpu_scmi_perf_domain *pd = to_gpu_scmi_pd(genpd);
+-    static const struct scmi_perf_proto_ops *perf_ops;
+-    const struct scmi_protocol_handle *ph;
+-    int ret;
+-
+-    perf_ops = pd->perf_ops;
+-    ph = pd->ph;
+-#if (KERNEL_VERSION(6, 7, 0) <= LINUX_VERSION_CODE) || defined(__ANDROID_COMMON_KERNEL__)
+-    ret = perf_ops->device_opps_add(ph, dev, pd->domain_id);
+-#else
+-    ret = perf_ops->device_opps_add(ph, dev);
+-#endif
+-    if (ret) {
+-        dev_err(dev, "failed to add opps to the device\n");
+-        return ret;
+-    }
+-
+-    return 0;
+-}
+-
+ static int sky1_gpu_set_devfreq_table(struct kbase_device *kbdev, int opp_index,
+ 				unsigned long freq, unsigned long volt) {
+ 	int j = 0;
+@@ -485,11 +457,9 @@ int sky1_gpu_init_perf_opp_table(struct kbase_device *kbdev, struct devfreq_dev_
+ 	unsigned long lowest_freq_khz = DEFAULT_REF_TIMEOUT_FREQ_KHZ;
+ 	unsigned long found_lowest_freq = 0;
+ 
+-	err = gpu_scmi_device_opp_table_parse(kbdev->sky1_perf_dev);
+-	if (err) {
+-		dev_err(kbdev->dev, "Failed to parse opp table from scmi, err = %d.\n", err);
+-		return err;
+-	}
++	/* OPPs are auto-populated on sky1_perf_dev by scmi_pd_attach_dev()
++	 * during dev_pm_domain_attach_by_name() in sky1_gpu_attach_pd().
++	 */
+ 
+ 	err = device_property_read_u32(kbdev->dev, "gpu-microvolt", &volt);
+ 	if (err) {
+diff --git a/include/linux/version_compat_defs.h b/include/linux/version_compat_defs.h
+index 4893714..4dc26a1 100755
+--- a/include/linux/version_compat_defs.h
++++ b/include/linux/version_compat_defs.h
+@@ -844,4 +844,17 @@ static inline int kbase_dma_fence_signal_helper(struct dma_fence *fence)
+ #endif
+ }
+ 
++/*
++ * Kernel 7.4 removed PG_private, SetPagePrivate(), and ClearPagePrivate();
++ * a non-zero page->private now indicates private data is attached.
++ */
++#if (KERNEL_VERSION(7, 4, 0) <= LINUX_VERSION_CODE)
++#ifndef SetPagePrivate
++#define SetPagePrivate(p) do { (void)(p); } while (0)
++#endif
++#ifndef ClearPagePrivate
++#define ClearPagePrivate(p) do { (void)(p); } while (0)
++#endif
++#endif /* KERNEL_VERSION(7, 4, 0) <= LINUX_VERSION_CODE */
++
+ #endif /* _VERSION_COMPAT_DEFS_H_ */
+-- 
+2.98.0
+

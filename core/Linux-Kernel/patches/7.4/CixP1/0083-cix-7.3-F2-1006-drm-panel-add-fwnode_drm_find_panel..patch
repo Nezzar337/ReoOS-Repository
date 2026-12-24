@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ReoOS <build@local>
+Date: Thu, 24 Dec 2026 10:23:37 +0100
+Subject: [PATCH 83/89] cix(7.3-F2):
+ 1006-drm-panel-add-fwnode_drm_find_panel.patch
+
+---
+ drivers/gpu/drm/drm_panel.c | 18 ++++++++++++++++++
+ include/drm/drm_panel.h     |  1 +
+ 2 files changed, 19 insertions(+)
+
+diff --git a/drivers/gpu/drm/drm_panel.c b/drivers/gpu/drm/drm_panel.c
+index c00529bfb..60653930a 100644
+--- a/drivers/gpu/drm/drm_panel.c
++++ b/drivers/gpu/drm/drm_panel.c
+@@ -1119,6 +1119,24 @@ static struct drm_panel *find_panel_by_fwnode(const struct fwnode_handle *fwnode
+ 	return ERR_PTR(-EPROBE_DEFER);
+ }
+ 
++/*
++ * fwnode_drm_find_panel - look up a panel by firmware node (uncounted form)
++ *
++ * Legacy lookup used by out-of-tree drivers: like of_drm_find_panel() the
++ * returned reference is not refcounted, so the caller must not call
++ * drm_panel_put() on it.
++ */
++struct drm_panel *fwnode_drm_find_panel(const struct fwnode_handle *fwnode)
++{
++	struct drm_panel *panel = find_panel_by_fwnode(fwnode);
++
++	if (!IS_ERR(panel))
++		drm_panel_put(panel);
++
++	return panel;
++}
++EXPORT_SYMBOL(fwnode_drm_find_panel);
++
+ /* Find panel by follower device */
+ static struct drm_panel *find_panel_by_dev(struct device *follower_dev)
+ {
+diff --git a/include/drm/drm_panel.h b/include/drm/drm_panel.h
+index 58113ea7d..5bd8aab6d 100644
+--- a/include/drm/drm_panel.h
++++ b/include/drm/drm_panel.h
+@@ -343,6 +343,7 @@ void drm_panel_enable(struct drm_panel *panel);
+ void drm_panel_disable(struct drm_panel *panel);
+ 
+ int drm_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector);
++struct drm_panel *fwnode_drm_find_panel(const struct fwnode_handle *fwnode);
+ 
+ #if defined(CONFIG_OF) && IS_ENABLED(CONFIG_DRM_PANEL)
+ struct drm_panel *of_drm_find_panel(const struct device_node *np);

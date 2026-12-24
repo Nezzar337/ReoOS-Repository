@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ReoOS <build@local>
+Date: Thu, 24 Dec 2026 11:35:16 +0100
+Subject: [PATCH] cix(7.4): expose VIDEOBUF2_DMA_SG for out-of-tree amvx
+
+---
+ drivers/media/common/videobuf2/Kconfig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/common/videobuf2/Kconfig b/drivers/media/common/videobuf2/Kconfig
+index d2223a12c..8f3d40ebd 100644
+--- a/drivers/media/common/videobuf2/Kconfig
++++ b/drivers/media/common/videobuf2/Kconfig
+@@ -23,7 +23,7 @@ config VIDEOBUF2_VMALLOC
+ 	select DMA_SHARED_BUFFER
+ 
+ config VIDEOBUF2_DMA_SG
+-	tristate
++	tristate "DMA scatter/gather buffer allocator"
+ 	select VIDEOBUF2_CORE
+ 	select VIDEOBUF2_MEMOPS
+ 

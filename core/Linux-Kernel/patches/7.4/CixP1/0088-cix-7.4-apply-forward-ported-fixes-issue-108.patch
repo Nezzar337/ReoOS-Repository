@@ -1,0 +1,1863 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ReoOS <build@local>
+Date: Thu, 24 Dec 2026 10:23:38 +0100
+Subject: [PATCH 88/89] cix(7.4): apply forward-ported fixes + issue #108
+
+---
+ drivers/acpi/thermal.c                        |  14 +
+ drivers/dma/arm-dma350.c                      | 104 +-
+ drivers/firmware/arm_scmi/bus.c               |   8 +-
+ drivers/firmware/arm_scmi/shmem.c             | 103 +-
+ .../firmware/arm_scmi/transports/mailbox.c    |  53 +-
+ drivers/gpio/gpio-cadence.c                   |  67 +-
+ drivers/pinctrl/cix/pinctrl-sky1-base.c       | 932 +++++++++++-------
+ drivers/reset/reset-sky1-audss.c              | 135 ++-
+ drivers/reset/reset-sky1.c                    |  20 +-
+ sound/hda/codecs/realtek/alc269.c             |   8 +
+ 10 files changed, 1002 insertions(+), 442 deletions(-)
+
+diff --git a/drivers/acpi/thermal.c b/drivers/acpi/thermal.c
+index 16b50ad2c..763d02640 100644
+--- a/drivers/acpi/thermal.c
++++ b/drivers/acpi/thermal.c
+@@ -630,6 +630,20 @@ static bool acpi_thermal_should_bind_cdev(struct thermal_zone_device *thermal,
+ 	acpi_handle parent_handle;
+ 	int i;
+ 
++	/*
++	 * For devfreq cooling devices, cdev->devdata points to a private
++	 * struct devfreq_cooling_device; resolve the underlying device via
++	 * dfc->devfreq->dev.parent.
++	 */
++	if (check_cdev_type(cdev, "devfreq")) {
++		struct devfreq_cooling_device *dfc = cdev->devdata;
++
++		if (dfc && dfc->devfreq && dfc->devfreq->dev.parent)
++			parent = dfc->devfreq->dev.parent;
++		else
++			parent = NULL;
++	}
++
+ 	/* Skip critical and hot trips and parentless cooling devices. */
+ 	if (!acpi_trip || !parent)
+ 		return false;
+diff --git a/drivers/dma/arm-dma350.c b/drivers/dma/arm-dma350.c
+index ca750dfa1..f100d4e93 100644
+--- a/drivers/dma/arm-dma350.c
++++ b/drivers/dma/arm-dma350.c
+@@ -990,12 +990,27 @@ static irqreturn_t d350_irq(int irq, void *data)
+ static int d350_alloc_chan_resources(struct dma_chan *chan)
+ {
+ 	struct d350_chan *dch = to_d350_chan(chan);
+-	int ret = request_irq(dch->irq, d350_irq, IRQF_SHARED,
+-			      vchan_chan_name(&dch->vc), dch);
+-	if (!ret)
+-		writel_relaxed(CH_INTREN_DONE | CH_INTREN_ERR, dch->base + CH_INTREN);
++	struct d350 *dmac = to_d350(chan->device);
++	int chan_id = dch->vc.chan.chan_id;
++	int ret;
+ 
+-	return ret;
++	ret = request_irq(dch->irq, d350_irq, IRQF_SHARED,
++			  vchan_chan_name(&dch->vc), dch);
++	if (ret)
++		return ret;
++
++	writel_relaxed(CH_INTREN_DONE | CH_INTREN_ERR, dch->base + CH_INTREN);
++
++	/*
++	 * Enable interrupt routing to AP via remote control regmap.
++	 * On Sky1, this sets bit N in AUDSS_CRU_AP_IRQ to route channel N
++	 * interrupts to the application processor.
++	 */
++	d350_enable_ap_irq(dmac, chan_id);
++	dev_dbg(chan->device->dev, "Enabled IRQ routing for channel %d\n",
++		chan_id);
++
++	return 0;
+ }
+ 
+ static void d350_free_chan_resources(struct dma_chan *chan)
+@@ -1381,14 +1396,89 @@ static int d350_probe(struct platform_device *pdev)
+ 	coherent = device_get_dma_attr(dev) == DEV_DMA_COHERENT;
+ 
+ 	dmac = devm_kzalloc_flex(dev, *dmac, channels, nchan);
+-	if (!dmac)
+-		return -ENOMEM;
++	if (!dmac) {
++		ret = -ENOMEM;
++		goto err_pm_put;
++	}
+ 
+ 	dmac->nchan = nchan;
++	dmac->clk = clk;
++	dmac->rst = rst;
++	dmac->base = base;
++	dmac->coherent = coherent;
++	platform_set_drvdata(pdev, dmac);
++
++	/* Initialize reserved memory region if specified in DT */
++	ret = of_reserved_mem_device_init(dev);
++	if (ret && ret != -ENODEV && ret != -EINVAL) {
++		dev_err(dev, "Failed to initialize reserved memory: %d\n", ret);
++		goto err_pm_put;
++	}
+ 
+ 	reg = readl_relaxed(base + DMAINFO + DMA_BUILDCFG1);
+ 	dmac->nreq = FIELD_GET(DMA_CFG_NUM_TRIGGER_IN, reg);
+ 
++	/*
++	 * Parse optional address translation for DMA-350 controllers
++	 * that have a different memory map view than the CPU.
++	 * Format: <cpu_addr dma_addr>
++	 */
++	{
++		u32 reg_map[2], ram_map[2];
++
++		if (device_property_read_u32_array(dev, "arm,reg-map",
++						   reg_map, 2) == 0) {
++			dmac->addr_xlat.reg_cpu = reg_map[0];
++			dmac->addr_xlat.reg_dma = reg_map[1];
++			dev_info(dev, "Address translation: reg 0x%llx -> 0x%llx\n",
++				 dmac->addr_xlat.reg_cpu, dmac->addr_xlat.reg_dma);
++		}
++
++		if (device_property_read_u32_array(dev, "arm,ram-map",
++						   ram_map, 2) == 0) {
++			dmac->addr_xlat.ram_cpu = ram_map[0];
++			dmac->addr_xlat.ram_dma = ram_map[1];
++			dev_info(dev, "Address translation: ram 0x%llx -> 0x%llx\n",
++				 dmac->addr_xlat.ram_cpu, dmac->addr_xlat.ram_dma);
++		}
++	}
++
++	/*
++	 * Parse optional remote control regmap (e.g., AUDSS CRU).
++	 * On Sky1, this is used to route DMA interrupts to the AP.
++	 */
++	dmac->remote_ctrl = syscon_regmap_lookup_by_phandle(dev->of_node,
++							    "arm,remote-ctrl");
++	if (IS_ERR(dmac->remote_ctrl) && has_acpi_companion(dev)) {
++		struct fwnode_handle *fw;
++		struct device *syscon_dev;
++
++		fw = fwnode_find_reference(dev_fwnode(dev),
++					  "arm,remote-ctrl", 0);
++		if (!IS_ERR(fw)) {
++			syscon_dev = bus_find_device_by_fwnode(
++					&platform_bus_type, fw);
++			fwnode_handle_put(fw);
++			if (syscon_dev) {
++				dmac->remote_ctrl = dev_get_regmap(
++							syscon_dev, NULL);
++				put_device(syscon_dev);
++				if (!dmac->remote_ctrl)
++					dmac->remote_ctrl = ERR_PTR(-EPROBE_DEFER);
++			}
++		}
++	}
++	if (IS_ERR(dmac->remote_ctrl)) {
++		if (PTR_ERR(dmac->remote_ctrl) == -ENODEV)
++			dmac->remote_ctrl = NULL;  /* Optional */
++		else
++			dev_dbg(dev, "No remote control regmap: %ld\n",
++				PTR_ERR(dmac->remote_ctrl));
++		dmac->remote_ctrl = NULL;
++	}
++	if (dmac->remote_ctrl)
++		dev_info(dev, "Using remote control regmap for interrupt routing\n");
++
+ 	dev_dbg(dev, "DMA-350 r%dp%d with %d channels, %d requests\n", r, p, dmac->nchan, dmac->nreq);
+ 
+ 	dmac->dma.dev = dev;
+diff --git a/drivers/firmware/arm_scmi/bus.c b/drivers/firmware/arm_scmi/bus.c
+index 7613ea289..a48551b3a 100644
+--- a/drivers/firmware/arm_scmi/bus.c
++++ b/drivers/firmware/arm_scmi/bus.c
+@@ -570,8 +570,14 @@ _scmi_device_create(struct fwnode_handle *fwnode, struct device *parent,
+ {
+ 	struct scmi_device *sdev;
+ 
+-	/* The perf device is only needed when it provides power domains. */
++	/*
++	 * The perf device is only needed when it provides power domains. Under
++	 * ACPI (CIX Sky1) the SCMI node carries no "#power-domain-cells": the
++	 * perf domain driver registers its provider on the protocol child node,
++	 * and the NPU and GPU look their perf domains up through it, so keep it.
++	 */
+ 	if (protocol == SCMI_PROTOCOL_PERF && !strcmp(name, "perf") &&
++	    !is_acpi_node(fwnode) &&
+ 	    !fwnode_property_present(fwnode, "#power-domain-cells"))
+ 		return NULL;
+ 
+diff --git a/drivers/firmware/arm_scmi/shmem.c b/drivers/firmware/arm_scmi/shmem.c
+index dadb37557..4028dfb2c 100644
+--- a/drivers/firmware/arm_scmi/shmem.c
++++ b/drivers/firmware/arm_scmi/shmem.c
+@@ -7,8 +7,13 @@
+ 
+ #include <linux/ktime.h>
+ #include <linux/io.h>
++#if IS_ENABLED(CONFIG_ACPI)
++#include <linux/acpi.h>
++#endif
+ #include <linux/of.h>
+ #include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/property.h>
+ #include <linux/processor.h>
+ #include <linux/types.h>
+ 
+@@ -204,23 +209,94 @@ static void __iomem *shmem_setup_iomap(struct scmi_chan_info *cinfo,
+ 	void __iomem *addr;
+ 	u32 reg_io_width;
+ 
+-	struct device_node *shmem __free(device_node) = of_parse_phandle(cdev->of_node,
+-		"shmem", idx);
+-
+-	if (!shmem)
+-		return IOMEM_ERR_PTR(-ENODEV);
+-
+-	if (!of_device_is_compatible(shmem, "arm,scmi-shmem"))
+-		return IOMEM_ERR_PTR(-ENXIO);
+-
+ 	/* Use a local on-stack as a working area when not provided */
+ 	if (!res)
+ 		res = &lres;
+ 
+-	ret = of_address_to_resource(shmem, 0, res);
+-	if (ret) {
+-		dev_err(cdev, "failed to get SCMI %s shared memory\n", desc);
+-		return IOMEM_ERR_PTR(ret);
++	/*
++	 * DT path (legacy): shmem is a phandle to a DT node with "reg".
++	 * ACPI/_DSD path: shmem is a fwnode reference to a platform device
++	 * exposing an _CRS IORESOURCE_MEM.
++	 */
++	if (cdev->of_node) {
++		struct device_node *shmem_np __free(device_node);
++
++		shmem_np = of_parse_phandle(cdev->of_node, "shmem", idx);
++		if (!shmem_np)
++			return IOMEM_ERR_PTR(-ENODEV);
++
++		if (!of_device_is_compatible(shmem_np, "arm,scmi-shmem"))
++			return IOMEM_ERR_PTR(-ENXIO);
++
++		ret = of_address_to_resource(shmem_np, 0, res);
++		if (ret) {
++			dev_err(cdev, "failed to get SCMI %s shared memory\n", desc);
++			return IOMEM_ERR_PTR(ret);
++		}
++
++		of_property_read_u32(shmem_np, "reg-io-width", &reg_io_width);
++	} else {
++		struct fwnode_reference_args args;
++		struct device *shmdev;
++		struct platform_device *shmpdev;
++		struct resource *r;
++
++		if (!cdev->fwnode)
++			return IOMEM_ERR_PTR(-ENODEV);
++
++		ret = fwnode_property_get_reference_args(cdev->fwnode,
++							 "shmem",
++							 NULL, 0, idx, &args);
++		if (ret) {
++			dev_err(cdev, "no SCMI %s shmem reference (idx=%d): %d\n",
++				desc, idx, ret);
++			return IOMEM_ERR_PTR(-ENODEV);
++		}
++
++		/* SHM0/SHM1 are ACPI devices -> platform devices */
++		shmdev = bus_find_device_by_fwnode(&platform_bus_type, args.fwnode);
++		if (!shmdev) {
++			dev_err(cdev, "SCMI %s shmem device not found for %pfw\n",
++				desc, args.fwnode);
++			return IOMEM_ERR_PTR(-ENODEV);
++		}
++
++		/* Optional sanity check: ACPI provides "compatible"="arm,scmi-shmem" */
++		if (device_property_match_string(shmdev, "compatible",
++						 "arm,scmi-shmem") < 0) {
++			dev_err(cdev, "SCMI %s shmem device %s not compatible\n",
++				desc, dev_name(shmdev));
++			put_device(shmdev);
++			return IOMEM_ERR_PTR(-ENXIO);
++		}
++
++		/* Optional: reg-io-width */
++		reg_io_width = 0;
++		device_property_read_u32(shmdev, "reg-io-width", &reg_io_width);
++#if IS_ENABLED(CONFIG_ACPI)
++		/*
++		 * CIX ACPI shmem may omit effective _DSD property wiring; use
++		 * 32-bit memcpy_{from,to}io when the HID matches.
++		 */
++		if (!reg_io_width) {
++			struct acpi_device *adev = ACPI_COMPANION(shmdev);
++
++			if (adev && (!strcmp(acpi_device_hid(adev), "CIXHA004") || !strcmp(acpi_device_hid(adev), "CIXHA005")))
++				reg_io_width = 4;
++		}
++#endif
++
++		shmpdev = to_platform_device(shmdev);
++		r = platform_get_resource(shmpdev, IORESOURCE_MEM, 0);
++		if (!r) {
++			dev_err(cdev, "SCMI %s shmem device %s has no MEM resource\n",
++				desc, dev_name(shmdev));
++			put_device(shmdev);
++			return IOMEM_ERR_PTR(-ENODEV);
++		}
++		*res = *r;
++
++		put_device(shmdev);
+ 	}
+ 
+ 	size = resource_size(res);
+@@ -235,7 +311,6 @@ static void __iomem *shmem_setup_iomap(struct scmi_chan_info *cinfo,
+ 		return IOMEM_ERR_PTR(-EADDRNOTAVAIL);
+ 	}
+ 
+-	of_property_read_u32(shmem, "reg-io-width", &reg_io_width);
+ 	switch (reg_io_width) {
+ 	case 4:
+ 		*ops = &shmem_io_ops32;
+diff --git a/drivers/firmware/arm_scmi/transports/mailbox.c b/drivers/firmware/arm_scmi/transports/mailbox.c
+index a989fcc14..9deea96a2 100644
+--- a/drivers/firmware/arm_scmi/transports/mailbox.c
++++ b/drivers/firmware/arm_scmi/transports/mailbox.c
+@@ -6,6 +6,8 @@
+  * Copyright (C) 2019-2024 ARM Ltd.
+  */
+ 
++#include <linux/acpi.h>
++#include <linux/property.h>
+ #include <linux/err.h>
+ #include <linux/device.h>
+ #include <linux/mailbox_client.h>
+@@ -80,23 +82,27 @@ static void rx_callback(struct mbox_client *cl, void *m)
+ static bool
+ mailbox_chan_available(struct fwnode_handle *fwnode, int prot_id, int idx)
+ {
+-	int num_mb;
+-	struct device_node *of_node = to_of_node(fwnode);
+-
+-	if (!of_node)
+-		return false;
++	struct fwnode_reference_args fwnode_args;
++	int num_mb, ret;
+ 
+ 	/*
+ 	 * Just check if bidirrectional channels are involved, and check the
+ 	 * index accordingly; proper full validation will be made later
+ 	 * in mailbox_chan_setup().
+ 	 */
+-	num_mb = of_count_phandle_with_args(of_node, "mboxes", "#mbox-cells");
++	num_mb = fwnode_count_reference_with_args(fwnode, "mboxes", "#mbox-cells");
+ 	if (num_mb == 3 && idx == 1)
+ 		idx = 2;
+ 
+-	return !of_parse_phandle_with_args(of_node, "mboxes",
+-					   "#mbox-cells", idx, NULL);
++	ret = fwnode_property_get_reference_args(fwnode, "mboxes",
++						 "#mbox-cells", 1, idx,
++						 &fwnode_args);
++	if (ret)
++		return false;
++
++	fwnode_handle_put(fwnode_args.fwnode);
++
++	return true;
+ }
+ 
+ /**
+@@ -121,10 +127,10 @@ static int mailbox_chan_validate(struct device *cdev, int *a2p_rx_chan,
+ 				 int *p2a_chan, int *p2a_rx_chan)
+ {
+ 	int num_mb, num_sh, ret = 0;
+-	struct device_node *np = cdev->of_node;
++	struct fwnode_handle *fwnode = dev_fwnode(cdev);
+ 
+-	num_mb = of_count_phandle_with_args(np, "mboxes", "#mbox-cells");
+-	num_sh = of_count_phandle_with_args(np, "shmem", NULL);
++	num_mb = fwnode_count_reference_with_args(fwnode, "mboxes", "#mbox-cells");
++	num_sh = fwnode_count_reference_with_args(fwnode, "shmem", NULL);
+ 	dev_dbg(cdev, "Found %d mboxes and %d shmems !\n", num_mb, num_sh);
+ 
+ 	/* Bail out if mboxes and shmem descriptors are inconsistent */
+@@ -132,20 +138,20 @@ static int mailbox_chan_validate(struct device *cdev, int *a2p_rx_chan,
+ 	    (num_mb == 1 && num_sh != 1) || (num_mb == 3 && num_sh != 2) ||
+ 	    (num_mb == 4 && num_sh != 2)) {
+ 		dev_warn(cdev,
+-			 "Invalid channel descriptor for '%pOF' - mbs:%d  shm:%d\n",
+-			 np, num_mb, num_sh);
++			 "Invalid channel descriptor for '%pfwf' - mbs:%d  shm:%d\n",
++			 fwnode, num_mb, num_sh);
+ 		return -EINVAL;
+ 	}
+ 
+ 	/* Bail out if provided shmem descriptors do not refer distinct areas  */
+ 	if (num_sh > 1) {
+-		struct device_node *np_tx __free(device_node) =
+-					of_parse_phandle(np, "shmem", 0);
+-		struct device_node *np_rx __free(device_node) =
+-					of_parse_phandle(np, "shmem", 1);
++		struct fwnode_handle *np_tx __free(fwnode_handle) =
++					fwnode_find_reference(fwnode, "shmem", 0);
++		struct fwnode_handle *np_rx __free(fwnode_handle) =
++					fwnode_find_reference(fwnode, "shmem", 1);
+ 
+ 		if (!np_tx || !np_rx || np_tx == np_rx) {
+-			dev_warn(cdev, "Invalid shmem descriptor for '%pOF'\n", np);
++			dev_warn(cdev, "Invalid shmem descriptor for '%pfwf'\n", fwnode);
+ 			ret = -EINVAL;
+ 		}
+ 	}
+@@ -399,8 +405,15 @@ static const struct of_device_id scmi_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, scmi_of_match);
+ 
+-DEFINE_SCMI_TRANSPORT_DRIVER(scmi_mailbox, scmi_mailbox_driver,
+-			     scmi_mailbox_desc, scmi_of_match, core);
++static const struct acpi_device_id scmi_acpi_match[] = {
++	{ .id = "CIXHA006" },
++	{ /* Sentinel */ },
++};
++MODULE_DEVICE_TABLE(acpi, scmi_acpi_match);
++
++__DEFINE_SCMI_TRANSPORT_DRIVER(scmi_mailbox, scmi_mailbox_driver,
++			       scmi_mailbox_desc, scmi_of_match,
++			       scmi_acpi_match, core);
+ module_platform_driver(scmi_mailbox_driver);
+ 
+ MODULE_AUTHOR("Sudeep Holla <sudeep.holla@arm.com>");
+diff --git a/drivers/gpio/gpio-cadence.c b/drivers/gpio/gpio-cadence.c
+index be4a2e953..449008116 100644
+--- a/drivers/gpio/gpio-cadence.c
++++ b/drivers/gpio/gpio-cadence.c
+@@ -116,47 +116,64 @@ static int cdns_gpio_irq_set_type(struct irq_data *d, unsigned int type)
+ {
+ 	struct gpio_chip *chip = irq_data_get_irq_chip_data(d);
+ 	struct cdns_gpio_chip *cgpio = gpiochip_get_data(chip);
+-	u32 int_value;
+-	u32 int_type;
+-	u32 int_any;
+ 	u32 mask = BIT(d->hwirq);
+-	int ret = 0;
++	u32 int_value, int_type, int_any_edge;
+ 
+ 	guard(gpio_generic_lock_irqsave)(&cgpio->gen_gc);
+ 
+ 	int_value = ioread32(cgpio->regs + CDNS_GPIO_IRQ_VALUE) & ~mask;
+ 	int_type = ioread32(cgpio->regs + CDNS_GPIO_IRQ_TYPE) & ~mask;
+-	/*
+-	 * Interrupt polarity and trigger behaviour is configured like this:
+-	 *
+-	 * (type, value)
+-	 * (0, 0) = Falling edge triggered
+-	 * (0, 1) = Rising edge triggered
+-	 * (1, 0) = Low level triggered
+-	 * (1, 1) = High level triggered
+-	 */
+-	int_any = ioread32(cgpio->regs + CDNS_GPIO_IRQ_ANY_EDGE) & ~mask;
++	int_any_edge = ioread32(cgpio->regs + CDNS_GPIO_IRQ_ANY_EDGE) & ~mask;
+ 
+-	if (type == IRQ_TYPE_LEVEL_HIGH) {
+-		int_type |= mask;
++	switch (type) {
++	case IRQ_TYPE_EDGE_RISING:
+ 		int_value |= mask;
+-	} else if (type == IRQ_TYPE_LEVEL_LOW) {
++		irq_set_handler_locked(d, handle_edge_irq);
++		break;
++	case IRQ_TYPE_EDGE_FALLING:
++		irq_set_handler_locked(d, handle_edge_irq);
++		break;
++	case IRQ_TYPE_EDGE_BOTH:
++		int_any_edge |= mask;
++		irq_set_handler_locked(d, handle_edge_irq);
++		break;
++	case IRQ_TYPE_LEVEL_HIGH:
+ 		int_type |= mask;
+-	} else if (type == IRQ_TYPE_EDGE_RISING) {
+ 		int_value |= mask;
+-	} else if (type == IRQ_TYPE_EDGE_FALLING) {
+-		/* edge trigger, int_value remains cleared for falling */
+-	} else if (type == IRQ_TYPE_EDGE_BOTH) {
+-		int_any |= mask;
+-	} else {
++		irq_set_handler_locked(d, handle_level_irq);
++		break;
++	case IRQ_TYPE_LEVEL_LOW:
++		int_type |= mask;
++		irq_set_handler_locked(d, handle_level_irq);
++		break;
++	default:
+ 		return -EINVAL;
+ 	}
+ 
+ 	iowrite32(int_value, cgpio->regs + CDNS_GPIO_IRQ_VALUE);
+ 	iowrite32(int_type, cgpio->regs + CDNS_GPIO_IRQ_TYPE);
+-	iowrite32(int_any, cgpio->regs + CDNS_GPIO_IRQ_ANY_EDGE);
++	iowrite32(int_any_edge, cgpio->regs + CDNS_GPIO_IRQ_ANY_EDGE);
+ 
+-	return ret;
++	return 0;
++}
++
++/*
++ * Called under irq_desc lock; wake_active is only consumed during
++ * suspend/shutdown after all wake setup is complete, so no additional
++ * locking is needed for this u32.
++ */
++static int cdns_gpio_irq_set_wake(struct irq_data *d, unsigned int enable)
++{
++	struct gpio_chip *chip = irq_data_get_irq_chip_data(d);
++	struct cdns_gpio_chip *cgpio = gpiochip_get_data(chip);
++	irq_hw_number_t hwirq = irqd_to_hwirq(d);
++
++	if (enable)
++		cgpio->wake_active |= BIT(hwirq);
++	else
++		cgpio->wake_active &= ~BIT(hwirq);
++
++	return 0;
+ }
+ 
+ static void cdns_gpio_irq_handler(struct irq_desc *desc)
+diff --git a/drivers/pinctrl/cix/pinctrl-sky1-base.c b/drivers/pinctrl/cix/pinctrl-sky1-base.c
+index 19f44f590..7b557d5f7 100644
+--- a/drivers/pinctrl/cix/pinctrl-sky1-base.c
++++ b/drivers/pinctrl/cix/pinctrl-sky1-base.c
+@@ -1,507 +1,718 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ //
+ // Author: Jerry Zhu <Jerry.Zhu@cixtech.com>
+-// Author: Gary Yang <gary.yang@cixtech.com>
+ 
+-#include <linux/device.h>
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/of_address.h>
++#include <linux/pinctrl/machine.h>
+ #include <linux/pinctrl/pinconf.h>
+-#include <linux/pinctrl/pinconf-generic.h>
+ #include <linux/pinctrl/pinctrl.h>
+ #include <linux/pinctrl/pinmux.h>
+-#include <linux/platform_device.h>
+-#include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/regmap.h>
++#include <linux/acpi.h>
++#include <linux/platform_device.h>
+ 
+ #include "../core.h"
+ #include "../pinconf.h"
+-#include "../pinctrl-utils.h"
+ #include "../pinmux.h"
+ #include "pinctrl-sky1.h"
+-
+-#define SKY1_PIN_SIZE		(4)
+-#define SKY1_MUX_MASK		GENMASK(8, 7)
+-#define SKY1_MUX_SHIFT		(7)
+-#define SKY1_PULLCONF_MASK	GENMASK(6, 5)
+-#define SKY1_PULLUP_BIT		(6)
+-#define SKY1_PULLDN_BIT		(5)
+-#define SKY1_DS_MASK		GENMASK(3, 0)
+-
+-#define CIX_PIN_NO_SHIFT	(8)
+-#define CIX_PIN_FUN_MASK	GENMASK(1, 0)
+-#define CIX_GET_PIN_NO(x)	((x) >> CIX_PIN_NO_SHIFT)
+-#define CIX_GET_PIN_FUNC(x)	((x) & CIX_PIN_FUN_MASK)
+-#define SKY1_DEFAULT_DS_VAL	(4)
+-
+-static const char * const sky1_gpio_functions[] = {
+-	"func0", "func1", "func2", "func3",
+-};
+-
+-static unsigned char sky1_ds_table[] = {
+-	2, 3, 5, 6, 8, 9, 11, 12, 13, 14, 17, 18, 20, 21, 23, 24,
+-};
+-
+-static bool sky1_pctrl_is_function_valid(struct sky1_pinctrl *spctl,
+-		u32 pin_num, u32 fnum)
++#include "../pinctrl-acpi.h"
++
++#define SKY1_PIN_SIZE		(0xc)
++#define SKY1_MUX_MASK		(0x180L)
++#define SKY1_CONF_MASK		(0x7fL)
++#define PADS_FUNCS_MASK		(0x3)
++#define PADS_FUNCS_BITS		(0x7)
++#define PADS_CONFS_MASK		(0x7f)
++
++static inline const struct group_desc *sky1_pinctrl_find_group_by_name(
++				struct pinctrl_dev *pctldev,
++				const char *name)
+ {
++	const struct group_desc *grp = NULL;
+ 	int i;
+ 
+-	for (i = 0; i < spctl->info->npins; i++) {
+-		const struct sky1_pin_desc *pin = spctl->info->pins + i;
+-
+-		if (pin->pin.number == pin_num) {
+-			if (fnum < pin->nfunc)
+-				return true;
+-
++	for (i = 0; i < pinctrl_generic_get_group_count(pctldev); i++) {
++		grp = pinctrl_generic_get_group(pctldev, i);
++		if (grp && !strcmp(grp->grp.name, name))
+ 			break;
+-		}
+ 	}
+ 
+-	return false;
++	return grp;
++}
++
++static void sky1_pin_dbg_show(struct pinctrl_dev *pctldev, struct seq_file *s,
++		   unsigned offset)
++{
++	seq_printf(s, "%s", dev_name(pctldev->dev));
+ }
+ 
+-static int sky1_pctrl_dt_node_to_map_func(struct sky1_pinctrl *spctl,
+-		u32 pin, u32 fnum, struct sky1_pinctrl_group *grp,
+-		struct pinctrl_map **map, unsigned int *reserved_maps,
+-		unsigned int *num_maps)
++static int sky1_dt_node_to_map(struct pinctrl_dev *pctldev,
++			struct device_node *np,
++			struct pinctrl_map **map, unsigned *num_maps)
+ {
+-	bool ret;
++	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
++	const struct group_desc *grp;
++	struct pinctrl_map *new_map;
++	struct device_node *parent;
++	struct sky1_pin *pin;
++	int map_num = 1;
++	int i, j;
++
++	/*
++	 * first find the group of this node and check if we need create
++	 * config maps for pins
++	 */
++	grp = sky1_pinctrl_find_group_by_name(pctldev, np->name);
++	if (!grp) {
++		dev_err(spctl->dev, "unable to find group for node %pOFn\n", np);
++		return -EINVAL;
++	}
+ 
+-	if (*num_maps == *reserved_maps)
+-		return -ENOSPC;
++	map_num += grp->grp.npins;
+ 
+-	(*map)[*num_maps].type = PIN_MAP_TYPE_MUX_GROUP;
+-	(*map)[*num_maps].data.mux.group = grp->name;
++	new_map = kmalloc_array(map_num, sizeof(struct pinctrl_map),
++				GFP_KERNEL);
++	if (!new_map)
++		return -ENOMEM;
++
++	*map = new_map;
++	*num_maps = map_num;
+ 
+-	ret = sky1_pctrl_is_function_valid(spctl, pin, fnum);
+-	if (!ret) {
+-		dev_err(spctl->dev, "invalid function %d on pin %d .\n",
+-				fnum, pin);
++	/* create mux map */
++	parent = of_get_parent(np);
++	if (!parent) {
++		kfree(new_map);
+ 		return -EINVAL;
+ 	}
++	new_map[0].type = PIN_MAP_TYPE_MUX_GROUP;
++	new_map[0].data.mux.function = parent->name;
++	new_map[0].data.mux.group = np->name;
++	of_node_put(parent);
++
++	/* create config map */
++	new_map++;
++	for (i = j = 0; i < grp->grp.npins; i++) {
++		pin = &((struct sky1_pin *)(grp->data))[i];
++
++		new_map[j].type = PIN_MAP_TYPE_CONFIGS_PIN;
++		new_map[j].data.configs.group_or_pin =
++			pin_get_name(pctldev, pin->offset/4);
++		new_map[j].data.configs.configs = &pin->configs;
++		new_map[j].data.configs.num_configs = 1;
++
++		j++;
++	}
+ 
+-	(*map)[*num_maps].data.mux.function = sky1_gpio_functions[fnum];
+-	(*num_maps)++;
++	dev_dbg(pctldev->dev, "maps: function %s group %s num %d\n",
++		(*map)->data.mux.function, (*map)->data.mux.group, map_num);
+ 
+ 	return 0;
+ }
+ 
+-static struct sky1_pinctrl_group *
+-sky1_pctrl_find_group_by_pin(struct sky1_pinctrl *spctl, u32 pin)
++static inline const char *
++sky1_pinctrl_find_pin_group(struct pinctrl_dev *pctldev,
++			    unsigned selector,
++			    unsigned int *pins_in,
++			    size_t npins_in)
+ {
+-	int i;
+-
+-	for (i = 0; i < spctl->info->npins; i++) {
+-		struct sky1_pinctrl_group *grp =
+-			(struct sky1_pinctrl_group *)spctl->groups + i;
+-
+-		if (grp->pin == pin)
+-			return grp;
++	int i, j;
++	int ret;
++	const char *const *groups;
++	unsigned int num_groups;
++	const unsigned int *pins;
++	unsigned int num_pins;
++
++	ret = pinmux_generic_get_function_groups(pctldev, selector, &groups,
++						 &num_groups);
++	for (i = 0; i < num_groups; i++) {
++		ret = pinctrl_get_group_pins(pctldev, groups[i], &pins,
++					     &num_pins);
++		if (npins_in != num_pins)
++			continue;
++		for (j = 0; j < num_pins; j++) {
++			if (pins[j] == pins_in[0])
++				return groups[i];
++		}
+ 	}
+-
+ 	return NULL;
+ }
+ 
+-static int sky1_pctrl_dt_subnode_to_map(struct pinctrl_dev *pctldev,
+-				      struct device_node *node,
+-				      struct pinctrl_map **map,
+-				      unsigned int *reserved_maps,
+-				      unsigned int *num_maps)
++static int sky1_acpi_node_to_map(struct pinctrl_dev *pctldev,
++				struct pinctrl_acpi_resource *info,
++				struct pinctrl_map **map,
++				unsigned int *num_maps_out)
+ {
+-	struct property *pins;
+-	u32 pinfunc, pin, func;
+-	int num_pins, num_funcs, maps_per_pin;
+-	unsigned long *configs;
+-	unsigned int num_configs;
+-	bool has_config = false;
+-	int i, err;
+-	unsigned int reserve = 0;
+-	struct sky1_pinctrl_group *grp;
+-	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
+-
+-	pins = of_find_property(node, "pinmux", NULL);
+-	if (!pins) {
+-		dev_err(spctl->dev, "missing pins property in node %pOFn .\n",
+-				node);
+-		return -EINVAL;
+-	}
+-
+-	err = pinconf_generic_parse_dt_config(node, pctldev, &configs,
+-		&num_configs);
+-	if (err)
+-		return err;
+-
+-	if (num_configs)
+-		has_config = true;
+-
+-	num_pins = pins->length / sizeof(u32);
+-	num_funcs = num_pins;
+-	maps_per_pin = 0;
+-	if (num_funcs)
+-		maps_per_pin++;
+-	if (has_config && num_pins >= 1)
+-		maps_per_pin++;
+-
+-	if (!num_pins || !maps_per_pin) {
+-		err = -EINVAL;
+-		goto exit;
+-	}
+-
+-	reserve = num_pins * maps_per_pin;
+-
+-	err = pinctrl_utils_reserve_map(pctldev, map,
+-			reserved_maps, num_maps, reserve);
+-	if (err < 0)
+-		goto exit;
+-
+-	for (i = 0; i < num_pins; i++) {
+-		err = of_property_read_u32_index(node, "pinmux",
+-				i, &pinfunc);
+-		if (err)
+-			goto exit;
++	struct pinctrl_map *new_map;
++	const struct function_desc *func;
++	struct pinctrl_acpi_config_node *config_node;
++	struct pinctrl_map_configs *map_config;
++	const char *grp;
++	size_t num_maps = 1;
++	unsigned int function_selector;
++	int ret = 0;
+ 
+-		pin = CIX_GET_PIN_NO(pinfunc);
+-		func = CIX_GET_PIN_FUNC(pinfunc);
+-		pctldev->num_functions = ARRAY_SIZE(sky1_gpio_functions);
++	new_map = kzalloc(sizeof(struct pinctrl_map), GFP_KERNEL);
+ 
+-		if (pin >= pctldev->desc->npins ||
+-			func >= pctldev->num_functions) {
+-			dev_err(spctl->dev, "invalid pins value.\n");
+-			err = -EINVAL;
+-			goto exit;
++	switch (info->type) {
++	case PINCTRL_ACPI_PIN_FUNCTION:
++		function_selector = info->function.function_number;
++		grp = sky1_pinctrl_find_pin_group(pctldev, function_selector,
++						  info->function.pins,
++						  info->function.npins);
++		if (!grp) {
++			dev_err(pctldev->dev, "Pin group cannot be found\n");
++			ret = -1;
++			goto out_free;
+ 		}
+-
+-		grp = sky1_pctrl_find_group_by_pin(spctl, pin);
++		new_map->type = PIN_MAP_TYPE_MUX_GROUP;
++		new_map->data.mux.group = grp;
++		func = pinmux_generic_get_function(pctldev, function_selector);
++		if (!func) {
++			dev_err(pctldev->dev, "Func numb %d cannot be mapped\n",
++				info->function.function_number);
++			ret = -1;
++			goto out_free;
++		}
++		new_map->data.mux.function = func->func->name;
++		break;
++	case PINCTRL_ACPI_PIN_CONFIG:
++		map_config = &new_map->data.configs;
++		new_map->type = PIN_MAP_TYPE_CONFIGS_PIN;
++		map_config->group_or_pin = pin_get_name(pctldev,
++							info->config.pin);
++		map_config->configs = devm_kcalloc(pctldev->dev,
++						   info->config.nconfigs,
++						   sizeof(unsigned long),
++						   GFP_KERNEL);
++		map_config->num_configs = 0;
++		list_for_each_entry(config_node, info->config.configs, node)
++			map_config->configs[map_config->num_configs++] =
++				config_node->config;
++		break;
++	case PINCTRL_ACPI_PIN_GRP_FUNCTION:
++		function_selector = info->function.function_number;
++		grp = pinctrl_generic_get_group_name(pctldev, info->function.group_number);
+ 		if (!grp) {
+-			dev_err(spctl->dev, "unable to match pin %d to group\n",
+-					pin);
+-			err = -EINVAL;
+-			goto exit;
++			dev_err(pctldev->dev, "Pin group cannot be found\n");
++			ret = -1;
++			goto out_free;
+ 		}
+-
+-		err = sky1_pctrl_dt_node_to_map_func(spctl, pin, func, grp,
+-				map, reserved_maps, num_maps);
+-		if (err < 0)
+-			goto exit;
+-
+-		if (has_config) {
+-			err = pinctrl_utils_add_map_configs(pctldev, map,
+-					reserved_maps, num_maps, grp->name,
+-					configs, num_configs,
+-					PIN_MAP_TYPE_CONFIGS_GROUP);
+-			if (err < 0)
+-				goto exit;
++		new_map->type = PIN_MAP_TYPE_MUX_GROUP;
++		new_map->data.mux.group = grp;
++		func = pinmux_generic_get_function(pctldev, function_selector);
++		if (!func) {
++			dev_err(pctldev->dev, "Func numb %d cannot be mapped\n",
++				info->function.function_number);
++			ret = -1;
++			goto out_free;
+ 		}
++		new_map->data.mux.function = func->func->name;
++		break;
++	default:
++		dev_warn(pctldev->dev, "Not support for type %d\n", info->type);
++		ret = -EINVAL;
++		goto out_free;
+ 	}
+ 
+-	err = 0;
+-
+-exit:
+-	kfree(configs);
+-	return err;
+-}
+-
+-static int sky1_pctrl_dt_node_to_map(struct pinctrl_dev *pctldev,
+-				 struct device_node *np_config,
+-				 struct pinctrl_map **map, unsigned int *num_maps)
+-{
+-	unsigned int reserved_maps;
+-	int ret;
+-
+-	*map = NULL;
+-	*num_maps = 0;
+-	reserved_maps = 0;
+-
+-	for_each_child_of_node_scoped(np_config, np) {
+-		ret = sky1_pctrl_dt_subnode_to_map(pctldev, np, map,
+-				&reserved_maps, num_maps);
+-		if (ret < 0) {
+-			pinctrl_utils_free_map(pctldev, *map, *num_maps);
+-			return ret;
+-		}
+-	}
++	*map = new_map;
++	*num_maps_out = num_maps;
+ 
+-	return 0;
++	return ret;
++out_free:
++	if(new_map)
++		kfree(new_map);
++	return ret;
+ }
+ 
+ static void sky1_dt_free_map(struct pinctrl_dev *pctldev,
+ 			     struct pinctrl_map *map,
+-			     unsigned int num_maps)
++			     unsigned num_maps)
+ {
+ 	kfree(map);
+ }
+ 
+-static int sky1_pctrl_get_groups_count(struct pinctrl_dev *pctldev)
++static void sky1_acpi_free_map(struct pinctrl_dev *pctldev,
++			       struct pinctrl_map *map,
++			       unsigned int num_maps)
+ {
+-	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
+-
+-	return spctl->info->npins;
++	kfree(map);
+ }
+ 
+-static const char *sky1_pctrl_get_group_name(struct pinctrl_dev *pctldev,
+-					      unsigned int group)
++static const struct pinctrl_ops sky1_pctrl_ops = {
++	.get_groups_count = pinctrl_generic_get_group_count,
++	.get_group_name = pinctrl_generic_get_group_name,
++	.get_group_pins = pinctrl_generic_get_group_pins,
++	.pin_dbg_show = sky1_pin_dbg_show,
++	.dt_node_to_map = sky1_dt_node_to_map,
++	.acpi_node_to_map = sky1_acpi_node_to_map,
++	.dt_free_map = sky1_dt_free_map,
++	.acpi_free_map = sky1_acpi_free_map,
++};
++
++static int sky1_pmx_set_one_pin(struct sky1_pinctrl *spctl,
++				    struct sky1_pin *pin)
+ {
+-	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
++	u32 reg_val;
++	u32 *pin_reg;
++
++	pin_reg = spctl->base + pin->offset;
++	if (!has_acpi_companion(spctl->dev)) {
++		reg_val = readl(pin_reg);
++		reg_val &= ~SKY1_MUX_MASK;
++		reg_val |= pin->configs & SKY1_MUX_MASK;
++	} else {
++		reg_val = pin->configs & (SKY1_MUX_MASK|SKY1_CONF_MASK);
++	}
++	writel(reg_val, pin_reg);
+ 
+-	return spctl->groups[group].name;
++	dev_dbg(spctl->dev, "write: offset 0x%x val 0x%x\n",
++		pin->offset, reg_val);
++	return 0;
+ }
+ 
+-static int sky1_pctrl_get_group_pins(struct pinctrl_dev *pctldev,
+-				      unsigned int group,
+-				      const unsigned int **pins,
+-				      unsigned int *num_pins)
++static int sky1_pmx_set(struct pinctrl_dev *pctldev, unsigned selector,
++		       unsigned int group)
+ {
+ 	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
++	const struct function_desc *func;
++	struct group_desc *grp;
++	struct sky1_pin *pin;
++	int i, err;
+ 
+-	*pins = (unsigned int *)&spctl->groups[group].pin;
+-	*num_pins = 1;
++	/*
++	 * Configure the mux mode for each pin in the group for a specific
++	 * function.
++	 */
++	grp = pinctrl_generic_get_group(pctldev, group);
++	if (!grp)
++		return -EINVAL;
+ 
+-	return 0;
+-}
++	func = pinmux_generic_get_function(pctldev, selector);
++	if (!func)
++		return -EINVAL;
+ 
+-static void sky1_pin_dbg_show(struct pinctrl_dev *pctldev, struct seq_file *s,
+-		   unsigned int offset)
+-{
+-	seq_printf(s, "%s", dev_name(pctldev->dev));
++	dev_dbg(spctl->dev, "enable function %d group %s\n",
++		selector, grp->grp.name);
++
++	for (i = 0; i < grp->grp.npins; i++) {
++		/*
++		 * Config for Sky1 one pin
++		 */
++		pin = &((struct sky1_pin *)(grp->data))[i];
++		err = sky1_pmx_set_one_pin(spctl, pin);
++		if (err)
++			return err;
++	}
++
++	return 0;
+ }
+ 
+-static const struct pinctrl_ops sky1_pctrl_ops = {
+-	.dt_node_to_map = sky1_pctrl_dt_node_to_map,
+-	.dt_free_map = sky1_dt_free_map,
+-	.get_groups_count = sky1_pctrl_get_groups_count,
+-	.get_group_name = sky1_pctrl_get_group_name,
+-	.get_group_pins = sky1_pctrl_get_group_pins,
+-	.pin_dbg_show = sky1_pin_dbg_show,
++struct pinmux_ops sky1_pmx_ops = {
++	.get_functions_count = pinmux_generic_get_function_count,
++	.get_function_name = pinmux_generic_get_function_name,
++	.get_function_groups = pinmux_generic_get_function_groups,
++	.set_mux = sky1_pmx_set,
+ };
+ 
+-static int sky1_pmx_set_one_pin(struct sky1_pinctrl *spctl,
+-				    unsigned int pin, unsigned char muxval)
++static int sky1_pinconf_get(struct pinctrl_dev *pctldev,
++			   unsigned int pin_id, unsigned long *config)
+ {
+-	u32 reg_val;
+-	void __iomem *pin_reg;
++	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
+ 
+-	pin_reg = spctl->base + pin * SKY1_PIN_SIZE;
+-	reg_val = readl(pin_reg);
+-	reg_val &= ~SKY1_MUX_MASK;
+-	reg_val |= muxval << SKY1_MUX_SHIFT;
+-	writel(reg_val, pin_reg);
++	if (spctl->pin_regs[pin_id] == -1)
++		return -EINVAL;
++	*config = readl(spctl->base + spctl->pin_regs[pin_id]);
+ 
+-	dev_dbg(spctl->dev, "write: offset 0x%x val 0x%x\n",
+-		pin * SKY1_PIN_SIZE, reg_val);
+ 	return 0;
+ }
+ 
+-static int sky1_pmx_set_mux(struct pinctrl_dev *pctldev,
+-			    unsigned int function,
+-			    unsigned int group)
++static int sky1_pinconf_set(struct pinctrl_dev *pctldev,
++			   unsigned int pin_id, unsigned long *configs,
++			   unsigned int num_configs)
+ {
+-	bool ret;
+ 	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
+-	struct sky1_pinctrl_group *g =
+-		(struct sky1_pinctrl_group *)spctl->groups + group;
++	u32 reg_val;
++	u32 *pin_reg;
++	int i;
+ 
+-	ret = sky1_pctrl_is_function_valid(spctl, g->pin, function);
+-	if (!ret) {
+-		dev_err(spctl->dev, "invalid function %d on group %d .\n",
+-				function, group);
+-		return -EINVAL;
++	pin_reg = spctl->base + spctl->pin_regs[pin_id];
++
++	for(i = 0; i < num_configs; i++) {
++		reg_val = readl(pin_reg);
++		reg_val &= ~SKY1_CONF_MASK;
++		reg_val |= (configs[i] & SKY1_CONF_MASK);
++		writel(reg_val, pin_reg);
++
++		dev_dbg(spctl->dev, "write: offset 0x%x val 0x%x\n",
++			spctl->pin_regs[pin_id], reg_val);
+ 	}
+ 
+-	sky1_pmx_set_one_pin(spctl, g->pin, function);
+ 	return 0;
+ }
+ 
+-static int sky1_pmx_get_funcs_cnt(struct pinctrl_dev *pctldev)
++static void sky1_pinconf_dbg_show(struct pinctrl_dev *pctldev,
++				   struct seq_file *s, unsigned int pin_id)
+ {
+-	return ARRAY_SIZE(sky1_gpio_functions);
++	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
++	u32 config;
++	u32 *pin_reg;
++
++	if (spctl->pin_regs[pin_id] == -1) {
++		seq_puts(s, "N/A");
++		return;
++	}
++
++	pin_reg = spctl->base + spctl->pin_regs[pin_id];
++	config = readl(pin_reg) & SKY1_CONF_MASK;
++
++	seq_printf(s, "0x%x", config);
+ }
+ 
+-static const char *sky1_pmx_get_func_name(struct pinctrl_dev *pctldev,
+-					   unsigned int selector)
++static void sky1_pinconf_group_dbg_show(struct pinctrl_dev *pctldev,
++					  struct seq_file *s, unsigned int group)
+ {
+-	return sky1_gpio_functions[selector];
++	struct group_desc *grp;
++	unsigned long config;
++	const char *name;
++	int i, pin_id, ret;
++
++	grp = pinctrl_generic_get_group(pctldev, group);
++	if (!grp)
++		return;
++
++	for (i = 0; i < grp->grp.npins; i++) {
++		struct sky1_pin *pin = &(((struct sky1_pin *)(grp->data))[i]);
++		pin_id = pin->offset / 4;
++
++		name = pin_get_name(pctldev, pin_id);
++		ret = sky1_pinconf_get(pctldev, pin_id, &config);
++		if (ret)
++			return;
++		seq_printf(s, "  %s: 0x%lx\n", name, config);
++	}
+ }
+ 
+-static int sky1_pmx_get_func_groups(struct pinctrl_dev *pctldev,
+-				     unsigned int function,
+-				     const char * const **groups,
+-				     unsigned int * const num_groups)
++static const struct pinconf_ops sky1_pinconf_ops = {
++	.pin_config_get = sky1_pinconf_get,
++	.pin_config_set = sky1_pinconf_set,
++	.pin_config_dbg_show = sky1_pinconf_dbg_show,
++	.pin_config_group_dbg_show = sky1_pinconf_group_dbg_show,
++};
++
++/*
++ * Each pin represented in sky1,pins consists of
++ * a number of u32 OFFSET and a number of u32 CONFIGS,
++ * the total size is OFFSET + CONFIGS for each pin.
++ *
++ * Default:
++ *     <offset, configs>
++ *     <4byte,  4byte>
++ */
++
++static void sky1_pinctrl_parse_pin(struct sky1_pinctrl *spctl,
++				       unsigned int *pin_id,
++				       struct sky1_pin *pin,
++				       const __be32 **list_p,
++				       struct device_node *np)
+ {
+-	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
++	const __be32 *list = *list_p;
++	unsigned int configs0, configs1;
+ 	const struct sky1_pinctrl_soc_info *info = spctl->info;
+ 
+-	*groups = spctl->grp_names;
+-	*num_groups = info->npins;
++	pin->offset = be32_to_cpu(*list++);
++	*pin_id = pin->offset / 4;
++	pin->pin_id = *pin_id;
+ 
+-	return 0;
+-}
++	configs0 = be32_to_cpu(*list++);
++	configs1 = be32_to_cpu(*list++);
++	pin->configs =  (((configs0 & PADS_FUNCS_MASK) << PADS_FUNCS_BITS) | (configs1 & PADS_CONFS_MASK));
++	spctl->pin_regs[*pin_id] = pin->offset;
+ 
+-static const struct pinmux_ops sky1_pmx_ops = {
+-	.get_functions_count = sky1_pmx_get_funcs_cnt,
+-	.get_function_groups = sky1_pmx_get_func_groups,
+-	.get_function_name = sky1_pmx_get_func_name,
+-	.set_mux = sky1_pmx_set_mux,
+-};
++	*list_p = list;
+ 
+-static int sky1_pconf_set_pull_select(struct sky1_pinctrl *spctl,
+-		unsigned int pin, bool enable, bool isup)
++	dev_dbg(spctl->dev, "%s: 0x%x 0x%08lx", info->pins[*pin_id].name,
++		pin->offset, pin->configs);
++}
++
++static int sky1_pinctrl_parse_groups(struct device_node *np,
++				    struct sky1_pinctrl *spctl,
++				    const char *grp_name,
++					    unsigned int *pin_array,
++					    struct sky1_pin *pin_data,
++					    unsigned int num_pins)
+ {
+-	u32 reg_val, reg_pullsel = 0;
+-	void __iomem *pin_reg;
++	struct sky1_pin *pin;
++	int size;
++	const __be32 *list;
++	int i;
+ 
+-	pin_reg = spctl->base + pin * SKY1_PIN_SIZE;
+-	reg_val = readl(pin_reg);
+-	reg_val &= ~SKY1_PULLCONF_MASK;
++	dev_dbg(spctl->dev, "group: %pOFn\n", np);
+ 
+-	if (!enable)
+-		goto update;
++	list = of_get_property(np, "sky1,pins", &size);
++	if (!list) {
++		list = of_get_property(np, "pinmux", &size);
++		if (!list) {
++			dev_err(spctl->dev,
++				"no sky1,pins and pins property in node %pOF\n", np);
++			return -EINVAL;
++		}
++	}
+ 
+-	if (isup)
+-		reg_pullsel = BIT(SKY1_PULLUP_BIT);
+-	else
+-		reg_pullsel = BIT(SKY1_PULLDN_BIT);
++	if (!size || size % SKY1_PIN_SIZE) {
++		dev_err(spctl->dev, "Invalid sky1,pins or pins property in node %pOF\n", np);
++		return -EINVAL;
++	}
+ 
+-update:
+-	reg_val |= reg_pullsel;
+-	writel(reg_val, pin_reg);
++	for (i = 0; i < num_pins; i++) {
++		pin = &pin_data[i];
++		sky1_pinctrl_parse_pin(spctl, &pin_array[i],
++				           pin, &list, np);
++	}
+ 
+-	dev_dbg(spctl->dev, "write: offset 0x%x val 0x%x\n",
+-		pin * SKY1_PIN_SIZE, reg_val);
+ 	return 0;
+ }
+ 
+-static int sky1_ds_to_index(unsigned char driving)
++static int sky1_pinctrl_parse_functions(struct device_node *np,
++				       struct sky1_pinctrl *spctl,
++				       u32 index)
+ {
+-	int i;
+-
+-	for (i = 0; i < sizeof(sky1_ds_table); i++)
+-		if (driving == sky1_ds_table[i])
+-			return i;
+-	return SKY1_DEFAULT_DS_VAL;
+-}
++	struct pinctrl_dev *pctl = spctl->pctl;
++	struct device_node *child;
++	struct sky1_pin *pin_data;
++	unsigned int *pin_array;
++	const char **group_names;
++	unsigned int num_groups;
++	unsigned int i = 0;
++	int ret;
+ 
+-static int sky1_pconf_set_driving(struct sky1_pinctrl *spctl,
+-		unsigned int pin, unsigned char driving)
+-{
+-	unsigned int reg_val, val;
+-	void __iomem *pin_reg;
++	dev_dbg(pctl->dev, "parse function(%d): %pOFn\n", index, np);
+ 
+-	if (pin >= spctl->info->npins)
++	num_groups = of_get_child_count(np);
++	if (num_groups == 0) {
++		dev_err(spctl->dev, "no groups defined in %pOF\n", np);
+ 		return -EINVAL;
++	}
+ 
+-	pin_reg = spctl->base + pin * SKY1_PIN_SIZE;
+-	reg_val = readl(pin_reg);
+-	reg_val &= ~SKY1_DS_MASK;
+-	val = sky1_ds_to_index(driving);
+-	reg_val |= (val & SKY1_DS_MASK);
+-	writel(reg_val, pin_reg);
++	group_names = devm_kcalloc(spctl->dev, num_groups,
++				   sizeof(char *), GFP_KERNEL);
++	if (!group_names)
++		return -ENOMEM;
+ 
+-	dev_dbg(spctl->dev, "write: offset 0x%x val 0x%x\n",
+-		pin * SKY1_PIN_SIZE, reg_val);
++	for_each_child_of_node(np, child)
++		group_names[i++] = child->name;
++
++	ret = pinmux_generic_add_function(pctl, np->name,
++					  group_names, num_groups, NULL);
++	if (ret < 0) {
++		of_node_put(child);
++		return ret;
++	}
++
++	i = 0;
++	for_each_child_of_node(np, child) {
++		const __be32 *list;
++		int size;
++
++		list = of_get_property(child, "sky1,pins", &size);
++		if (!list)
++			list = of_get_property(child, "pinmux", &size);
++		if (!list || !size || size % SKY1_PIN_SIZE)
++			continue;
++
++		pin_data = devm_kcalloc(spctl->dev,
++					 size / SKY1_PIN_SIZE,
++					 sizeof(struct sky1_pin),
++					 GFP_KERNEL);
++		pin_array = devm_kcalloc(spctl->dev,
++					 size / SKY1_PIN_SIZE,
++					 sizeof(unsigned int),
++					 GFP_KERNEL);
++		if (!pin_array || !pin_data) {
++			of_node_put(child);
++			return -ENOMEM;
++		}
++
++		sky1_pinctrl_parse_groups(child, spctl, child->name,
++					   pin_array, pin_data,
++					   size / SKY1_PIN_SIZE);
++
++		pinctrl_generic_add_group(pctl, child->name,
++					   pin_array, size / SKY1_PIN_SIZE,
++					   pin_data);
++	}
+ 
+ 	return 0;
+ }
+ 
+-static int sky1_pconf_parse_conf(struct pinctrl_dev *pctldev,
+-		unsigned int pin, enum pin_config_param param,
+-		enum pin_config_param arg)
++static bool sky1_pinctrl_dt_is_flat_functions(struct device_node *np)
+ {
+-	int ret = 0;
+-	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
++	struct device_node *function_np;
++	struct device_node *pinctrl_np;
+ 
+-	switch (param) {
+-	case PIN_CONFIG_BIAS_DISABLE:
+-		ret = sky1_pconf_set_pull_select(spctl, pin, false, false);
+-		break;
+-	case PIN_CONFIG_BIAS_PULL_UP:
+-		ret = sky1_pconf_set_pull_select(spctl, pin, true, true);
+-		break;
+-	case PIN_CONFIG_BIAS_PULL_DOWN:
+-		ret = sky1_pconf_set_pull_select(spctl, pin, true, false);
+-		break;
+-	case PIN_CONFIG_DRIVE_STRENGTH:
+-		ret = sky1_pconf_set_driving(spctl, pin, arg);
+-		break;
+-	default:
+-		ret = -EINVAL;
++	for_each_child_of_node(np, function_np) {
++		if (of_property_read_bool(function_np, "sky1,pins")) {
++			of_node_put(function_np);
++			return true;
++		}
++
++		for_each_child_of_node(function_np, pinctrl_np) {
++			if (of_property_read_bool(pinctrl_np, "sky1,pins")) {
++				of_node_put(pinctrl_np);
++				of_node_put(function_np);
++				return false;
++			}
++		}
+ 	}
+ 
+-	return ret;
++	return true;
+ }
+ 
+-static int sky1_pconf_group_get(struct pinctrl_dev *pctldev,
+-				 unsigned int group,
+-				 unsigned long *config)
++static int sky1_pinctrl_probe_dt(struct platform_device *pdev,
++				struct sky1_pinctrl *spctl)
+ {
+-	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
+-	struct sky1_pinctrl_group *g = &spctl->groups[group];
++	struct device_node *np = pdev->dev.of_node;
++	struct device_node *child;
++	u32 nfuncs = 0;
++	u32 i = 0;
++	bool flat_funcs;
++
++	if (!np)
++		return -ENODEV;
++
++	flat_funcs = sky1_pinctrl_dt_is_flat_functions(np);
++	if (flat_funcs) {
++		nfuncs = 1;
++	} else {
++		nfuncs = of_get_child_count(np);
++		if (nfuncs == 0) {
++			dev_err(&pdev->dev, "no functions defined\n");
++			return -EINVAL;
++		}
++	}
+ 
+-	*config = g->config;
++	if (flat_funcs) {
++		sky1_pinctrl_parse_functions(np, spctl, 0);
++	} else {
++		i = 0;
++		for_each_child_of_node(np, child)
++			sky1_pinctrl_parse_functions(child, spctl, i++);
++	}
+ 
+ 	return 0;
+ }
+ 
+-static int sky1_pconf_group_set(struct pinctrl_dev *pctldev, unsigned int group,
+-				 unsigned long *configs, unsigned int num_configs)
++static void
++sky1_free_acpi_group_desc(struct pinctrl_acpi_group_desc *acpi_grp_desc)
+ {
+-	struct sky1_pinctrl *spctl = pinctrl_dev_get_drvdata(pctldev);
+-	struct sky1_pinctrl_group *g = &spctl->groups[group];
++	if (!acpi_grp_desc)
++		return;
++
++	if (acpi_grp_desc->vendor_data)
++		kfree(acpi_grp_desc->vendor_data);
++
++	if (acpi_grp_desc->num_pins)
++		kfree(acpi_grp_desc->pins);
++
++	if (acpi_grp_desc->name)
++		kfree(acpi_grp_desc->name);
++
++	kfree(acpi_grp_desc);
++}
++
++static int
++sky1_pinctrl_parse_groups_acpi(struct pinctrl_acpi_group_desc *acpi_grp,
++			       struct sky1_pinctrl *spctl)
++{
++	struct sky1_pin *pin_data;
++	unsigned int *pin_array;
++	__be16 *vendor;
+ 	int i, ret;
+ 
+-	for (i = 0; i < num_configs; i++) {
+-		ret = sky1_pconf_parse_conf(pctldev, g->pin,
+-			pinconf_to_config_param(configs[i]),
+-			pinconf_to_config_argument(configs[i]));
+-		if (ret < 0)
+-			return ret;
++	pin_data = devm_kcalloc(spctl->dev, acpi_grp->num_pins,
++				 sizeof(struct sky1_pin),
++				 GFP_KERNEL);
++	pin_array = devm_kcalloc(spctl->dev, acpi_grp->num_pins,
++				 sizeof(unsigned int),
++				 GFP_KERNEL);
++	if (!pin_data || !pin_array)
++		return -ENOMEM;
+ 
+-		g->config = configs[i];
++	vendor = (__be16 *)acpi_grp->vendor_data;
++	for (i = 0; i < acpi_grp->num_pins; i++) {
++		struct sky1_pin *pin = &pin_data[i];
++		pin->pin_id = acpi_grp->pins[i];
++		pin->offset = be16_to_cpu(*vendor++);
++		pin->configs = be16_to_cpu(*vendor++);
++
++		spctl->pin_regs[pin->pin_id] = pin->offset;
++		if (pin->offset/4 != pin->pin_id)
++			dev_warn(spctl->dev, "pin(%d) and reg(0x%x) unmatched!\n",
++				 pin->pin_id, pin->offset);
++		pin_array[i] = pin->pin_id;
++
++		dev_dbg(spctl->dev, "%s: 0x%x 0x%08lx\n",
++			spctl->info->pins[pin->pin_id].name,
++			pin->offset, pin->configs);
+ 	}
+ 
+-	return 0;
+-}
++	ret = pinctrl_generic_add_group(spctl->pctl, devm_kstrdup(spctl->dev, acpi_grp->name, GFP_KERNEL),
++					 pin_array, acpi_grp->num_pins, pin_data);
++	if (ret < 0)
++		dev_err(spctl->dev, "failed to add group %s: %d\n",
++			acpi_grp->name, ret);
+ 
+-static const struct pinconf_ops sky1_pinconf_ops = {
+-	.pin_config_group_get	= sky1_pconf_group_get,
+-	.pin_config_group_set	= sky1_pconf_group_set,
+-};
++	return ret;
++}
+ 
+-static int sky1_pctrl_build_state(struct platform_device *pdev)
++static int sky1_pinctrl_probe_acpi(struct platform_device *pdev,
++				  struct sky1_pinctrl *spctl)
+ {
+-	struct sky1_pinctrl *spctl = platform_get_drvdata(pdev);
+-	const struct sky1_pinctrl_soc_info *info = spctl->info;
+-	int i;
++	struct pinctrl_acpi_group_desc *acpi_grp, *temp;
++	struct list_head pinctrl_group_list;
++	struct acpi_device *acpi_dev = ACPI_COMPANION(&pdev->dev);
++	const char **group_names;
++	struct pinctrl_dev *pctl = spctl->pctl;
++	int num_groups = 0;
++	int ret, index = 0;
+ 
+-	/* Allocate groups */
+-	spctl->groups = devm_kzalloc_objs(&pdev->dev, *spctl->groups,
+-					  info->npins);
+-	if (!spctl->groups)
+-		return -ENOMEM;
++	INIT_LIST_HEAD(&pinctrl_group_list);
++	ret = pinctrl_acpi_get_pin_groups(acpi_dev, &pinctrl_group_list);
+ 
+-	/* We assume that one pin is one group, use pin name as group name. */
+-	spctl->grp_names = devm_kzalloc_objs(&pdev->dev, *spctl->grp_names,
+-					     info->npins);
+-	if (!spctl->grp_names)
++	list_for_each_entry(acpi_grp, &pinctrl_group_list, list)
++		num_groups++;
++
++	if (num_groups == 0)
++		dev_warn(&pdev->dev, "no pin groups found in ACPI resources\n");
++
++	spctl->ngroups = num_groups;
++
++	group_names = devm_kzalloc(spctl->dev,
++				   num_groups * sizeof(char *),
++				   GFP_KERNEL);
++	if (!group_names)
+ 		return -ENOMEM;
+ 
+-	for (i = 0; i < info->npins; i++) {
+-		const struct sky1_pin_desc *pin = spctl->info->pins + i;
+-		struct sky1_pinctrl_group *group =
+-			(struct sky1_pinctrl_group *)spctl->groups + i;
++	list_for_each_entry(acpi_grp, &pinctrl_group_list, list)
++		group_names[index++] = devm_kstrdup(spctl->dev, acpi_grp->name, GFP_KERNEL);
+ 
+-		group->name = pin->pin.name;
+-		group->pin = pin->pin.number;
+-		spctl->grp_names[i] = pin->pin.name;
++	pinmux_generic_add_function(pctl, dev_name(&pdev->dev),
++				    group_names, num_groups, NULL);
++
++	list_for_each_entry_safe(acpi_grp, temp, &pinctrl_group_list, list) {
++		sky1_pinctrl_parse_groups_acpi(acpi_grp, spctl);
++		list_del(&acpi_grp->list);
++		sky1_free_acpi_group_desc(acpi_grp);
+ 	}
+ 
+ 	return 0;
+-}
+ 
+ int sky1_base_pinctrl_probe(struct platform_device *pdev,
+ 		      const struct sky1_pinctrl_soc_info *info)
+@@ -538,24 +749,19 @@ int sky1_base_pinctrl_probe(struct platform_device *pdev,
+ 	if (!sky1_pinctrl_desc)
+ 		return -ENOMEM;
+ 
+-	pins = devm_kzalloc_objs(&pdev->dev, *pins, info->npins);
+-	if (!pins)
+-		return -ENOMEM;
+-	for (i = 0; i < info->npins; i++)
+-		pins[i] = info->pins[i].pin;
+-
+-	ret = sky1_pctrl_build_state(pdev);
+-	if (ret)
+-		return ret;
+-
+ 	sky1_pinctrl_desc->name = dev_name(&pdev->dev);
+-	sky1_pinctrl_desc->pins = pins;
++	sky1_pinctrl_desc->pins = info->pins;
+ 	sky1_pinctrl_desc->npins = info->npins;
+ 	sky1_pinctrl_desc->pctlops = &sky1_pctrl_ops;
+ 	sky1_pinctrl_desc->pmxops = &sky1_pmx_ops;
+ 	sky1_pinctrl_desc->confops = &sky1_pinconf_ops;
+ 	sky1_pinctrl_desc->owner = THIS_MODULE;
++
++	mutex_init(&spctl->mutex);
++
++	spctl->info = info;
+ 	spctl->dev = &pdev->dev;
++	platform_set_drvdata(pdev, spctl);
+ 	ret = devm_pinctrl_register_and_init(&pdev->dev,
+ 					     sky1_pinctrl_desc, spctl,
+ 					     &spctl->pctl);
+diff --git a/drivers/reset/reset-sky1-audss.c b/drivers/reset/reset-sky1-audss.c
+index 1ef98327d..3b4c1bc66 100644
+--- a/drivers/reset/reset-sky1-audss.c
++++ b/drivers/reset/reset-sky1-audss.c
+@@ -100,41 +100,156 @@ static const struct reset_control_ops sky1_audss_reset_ops = {
+ 	.deassert = sky1_audss_reset_deassert,
+ };
+ 
+-static int sky1_audss_reset_probe(struct auxiliary_device *adev,
+-				  const struct auxiliary_device_id *id)
++/*
++ * Register the reset controller against @fwnode (ACPI provider) when given,
++ * otherwise against the device's of_node (DT path).  reset_controller_register
++ * rejects a controller with both set, so only one is populated.
++ */
++static int sky1_audss_reset_register(struct device *dev, struct regmap *regmap,
++				     struct fwnode_handle *fwnode)
+ {
+ 	struct sky1_audss_reset *priv;
+-	struct device *dev = &adev->dev;
+ 
+ 	priv = devm_kzalloc_obj(dev, *priv);
+ 	if (!priv)
+ 		return -ENOMEM;
+ 
+-	priv->regmap = dev_get_regmap(dev->parent, NULL);
+-	if (!priv->regmap)
+-		return dev_err_probe(dev, -ENODEV, "failed to get parent regmap\n");
+-
++	priv->regmap = regmap;
+ 	priv->map = sky1_audss_reset_map;
+ 	priv->rcdev.owner = THIS_MODULE;
+ 	priv->rcdev.nr_resets = ARRAY_SIZE(sky1_audss_reset_map);
+ 	priv->rcdev.ops = &sky1_audss_reset_ops;
+-	priv->rcdev.of_node = dev->of_node;
+ 	priv->rcdev.dev = dev;
++	if (fwnode)
++		priv->rcdev.fwnode = fwnode;
++	else
++		priv->rcdev.of_node = dev->of_node;
+ 
+ 	return devm_reset_controller_register(dev, &priv->rcdev);
+ }
+ 
++/* DT: auxiliary device spawned by the AUDSS clock driver. */
++static int sky1_audss_reset_probe(struct auxiliary_device *adev,
++				  const struct auxiliary_device_id *id)
++{
++	struct device *dev = &adev->dev;
++	struct regmap *regmap;
++
++	regmap = dev_get_regmap(dev->parent, NULL);
++	if (!regmap)
++		return dev_err_probe(dev, -ENODEV, "failed to get parent regmap\n");
++
++	return sky1_audss_reset_register(dev, regmap, NULL);
++}
++
+ static const struct auxiliary_device_id sky1_audss_reset_ids[] = {
+ 	{ .name = "clk_sky1_audss.reset" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(auxiliary, sky1_audss_reset_ids);
+ 
+-static struct auxiliary_driver sky1_audss_reset_driver = {
++static struct auxiliary_driver sky1_audss_reset_aux_driver = {
+ 	.probe = sky1_audss_reset_probe,
+ 	.id_table = sky1_audss_reset_ids,
+ };
+-module_auxiliary_driver(sky1_audss_reset_driver);
++
++#ifdef CONFIG_ACPI
++/*
++ * Resolve the AUDSS CRU regmap from the "audss_cru" _DSD reference, which
++ * points at the CIXHA018 syscon provider that owns the MMIO.  Used by the
++ * ACPI platform path where the reset device (CIXH6062) does not map the
++ * registers itself.
++ */
++static struct regmap *sky1_audss_resolve_regmap(struct device *dev)
++{
++	struct fwnode_handle *fw;
++	struct device *syscon_dev;
++	struct regmap *regmap;
++
++	fw = fwnode_find_reference(dev_fwnode(dev), "audss_cru", 0);
++	if (IS_ERR(fw))
++		return ERR_CAST(fw);
++
++	syscon_dev = bus_find_device_by_fwnode(&platform_bus_type, fw);
++	fwnode_handle_put(fw);
++	if (!syscon_dev)
++		return ERR_PTR(-EPROBE_DEFER);
++
++	regmap = dev_get_regmap(syscon_dev, NULL);
++	put_device(syscon_dev);
++	if (!regmap)
++		return ERR_PTR(-EPROBE_DEFER);
++
++	return regmap;
++}
++
++/* ACPI: dedicated reset device (CIXH6062), separate from the clock (CIXH6061). */
++static int sky1_audss_reset_acpi_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct regmap *regmap;
++	int ret;
++
++	regmap = sky1_audss_resolve_regmap(dev);
++	if (IS_ERR(regmap))
++		return dev_err_probe(dev, PTR_ERR(regmap),
++				     "failed to get audss_cru regmap\n");
++
++	ret = sky1_audss_reset_register(dev, regmap, dev_fwnode(dev));
++	if (ret)
++		return ret;
++
++	/* CIXH6062 is the DLKL/_DEP supplier for DMA, I2S, HDA, etc. */
++	acpi_dev_clear_dependencies(ACPI_COMPANION(dev));
++
++	return 0;
++}
++
++static const struct acpi_device_id sky1_audss_reset_acpi_match[] = {
++	{ "CIXH6062", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(acpi, sky1_audss_reset_acpi_match);
++
++static struct platform_driver sky1_audss_reset_platform_driver = {
++	.probe = sky1_audss_reset_acpi_probe,
++	.driver = {
++		.name = "sky1-audss-reset",
++		.acpi_match_table = sky1_audss_reset_acpi_match,
++	},
++};
++#endif
++
++static int __init sky1_audss_reset_init(void)
++{
++	int ret;
++
++#ifdef CONFIG_ACPI
++	ret = platform_driver_register(&sky1_audss_reset_platform_driver);
++	if (ret)
++		return ret;
++#endif
++
++	ret = auxiliary_driver_register(&sky1_audss_reset_aux_driver);
++	if (ret) {
++#ifdef CONFIG_ACPI
++		platform_driver_unregister(&sky1_audss_reset_platform_driver);
++#endif
++		return ret;
++	}
++
++	return 0;
++}
++module_init(sky1_audss_reset_init);
++
++static void __exit sky1_audss_reset_exit(void)
++{
++	auxiliary_driver_unregister(&sky1_audss_reset_aux_driver);
++#ifdef CONFIG_ACPI
++	platform_driver_unregister(&sky1_audss_reset_platform_driver);
++#endif
++}
++module_exit(sky1_audss_reset_exit);
+ 
+ MODULE_AUTHOR("Joakim Zhang <joakim.zhang@cixtech.com>");
+ MODULE_DESCRIPTION("Cix Sky1 Audio Subsystem reset driver");
+diff --git a/drivers/reset/reset-sky1.c b/drivers/reset/reset-sky1.c
+index b78ef8c95..72858602f 100644
+--- a/drivers/reset/reset-sky1.c
++++ b/drivers/reset/reset-sky1.c
+@@ -324,15 +324,31 @@ static int sky1_reset_probe(struct platform_device *pdev)
+ {
+ 	struct sky1_src *sky1src;
+ 	struct device *dev = &pdev->dev;
++	struct resource *res;
++	void __iomem *base;
+ 	const struct sky1_src_variant *variant;
++	struct regmap_config config = {
++		.reg_bits = 32,
++		.val_bits = 32,
++		.reg_stride = 4,
++		.name = "src",
++	};
+ 
+ 	sky1src = devm_kzalloc_obj(dev, *sky1src);
+ 	if (!sky1src)
+ 		return -ENOMEM;
+ 
+-	variant = of_device_get_match_data(dev);
++	variant = device_get_match_data(dev);
+ 
+-	sky1src->regmap = device_node_to_regmap(dev->of_node);
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -ENOENT;
++
++	base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!base)
++		return -ENOMEM;
++
++	sky1src->regmap = devm_regmap_init_mmio(dev, base, &config);
+ 	if (IS_ERR(sky1src->regmap)) {
+ 		return dev_err_probe(dev, PTR_ERR(sky1src->regmap),
+ 				     "Unable to get sky1-src regmap");
+diff --git a/sound/hda/codecs/realtek/alc269.c b/sound/hda/codecs/realtek/alc269.c
+index f326b3ab1..0a0e640c5 100644
+--- a/sound/hda/codecs/realtek/alc269.c
++++ b/sound/hda/codecs/realtek/alc269.c
+@@ -4596,6 +4596,14 @@ enum {
+ 	ALC256_FIXUP_ASUS_SPEAKER_COEFS,
+ 	ALC245_FIXUP_MINISFORUM_V3_MIC_NO_PRESENCE,
+ 	ALC287_FIXUP_TAS2781_I2C_DAC,
++	ALC256_FIXUP_CIX_SKY1_EVB,
++	ALC256_FIXUP_CIX_SKY1_EVB_COEF,
++	ALC256_FIXUP_CIX_SKY1_ORION_O6,
++	ALC256_FIXUP_CIX_SKY1_ORION_O6_COEF,
++	ALC269_FIXUP_CIX_SKY1_ORAPI_6P,
++	ALC269_FIXUP_CIX_SKY1_ORAPI_6P_COEF,
++	ALC269_FIXUP_CIX_SKY1_ORAPI_6P_AMP,
++	ALC256_FIXUP_CIX_SKY1_NO_AUTO_MIC,
+ };
+ 
+ /* A special fixup for Lenovo C940 and Yoga Duet 7;

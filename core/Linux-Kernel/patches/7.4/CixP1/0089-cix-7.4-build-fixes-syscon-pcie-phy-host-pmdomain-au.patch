@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ReoOS <build@local>
+Date: Thu, 24 Dec 2026 11:25:50 +0100
+Subject: [PATCH 89/89] cix(7.4): build fixes (syscon, pcie phy/host, pmdomain,
+ audio, drm)
+
+---
+ drivers/gpu/drm/cix/cix_virtual.c             |  7 ++++++-
+ drivers/gpu/drm/cix/dptx/trilin_dptx.c        |  2 +-
+ drivers/gpu/drm/cix/dptx/trilin_drm_mst.c     |  2 +-
+ .../gpu/drm/cix/linlon-dp/linlondp_cluster.c  |  6 +++---
+ drivers/gpu/drm/cix/linlon-dp/linlondp_crtc.c | 20 +++++++++----------
+ drivers/gpu/drm/cix/linlon-dp/linlondp_drv.c  |  2 +-
+ drivers/gpu/drm/cix/linlon-dp/linlondp_kms.c  |  2 +-
+ .../gpu/drm/cix/linlon-dp/linlondp_plane.c    | 17 ++++++++--------
+ drivers/gpu/drm/cix/linlon-dp/linlondp_pm.c   |  2 +-
+ drivers/pci/controller/cadence/pci-sky1-cix.c |  4 +++-
+ drivers/phy/cix/phy-cix-pcie.c                |  1 +
+ drivers/pinctrl/cix/pinctrl-sky1-base.c       |  1 +
+ drivers/pmdomain/core.c                       |  2 +-
+ include/linux/mfd/syscon.h                    |  2 +-
+ sound/hda/controllers/cix-ipbloq.c            |  2 +-
+ sound/soc/cix/card-utils.c                    |  6 ++++++
+ 16 files changed, 45 insertions(+), 33 deletions(-)
+
+diff --git a/drivers/gpu/drm/cix/cix_virtual.c b/drivers/gpu/drm/cix/cix_virtual.c
+index 65873d696..db73ecfd8 100644
+--- a/drivers/gpu/drm/cix/cix_virtual.c
++++ b/drivers/gpu/drm/cix/cix_virtual.c
+@@ -87,6 +87,10 @@ cix_virtual_encoder_helper_funcs = {
+ 	.atomic_check	= cix_virtual_encoder_atomic_check,
+ };
+ 
++static const struct drm_encoder_funcs cix_virtual_encoder_funcs = {
++	.destroy	= drm_encoder_cleanup,
++};
++
+ static int cix_virtual_add_modes_noedid(struct drm_connector *connector,
+ 			int hdisplay, int vdisplay)
+ {
+@@ -198,7 +202,8 @@ cix_virtual_bind(struct device *comp, struct device *master,
+ 
+ 	drm_encoder_helper_add(encoder, &cix_virtual_encoder_helper_funcs);
+ 
+-	ret = drm_simple_encoder_init(drm, encoder, DRM_MODE_ENCODER_VIRTUAL);
++	ret = drm_encoder_init(drm, encoder, &cix_virtual_encoder_funcs,
++			       DRM_MODE_ENCODER_VIRTUAL, NULL);
+ 	if (ret) {
+ 		dev_err(vd->dev, "failed to init simple encoder : %d\n", ret);
+ 		return ret;
+diff --git a/drivers/gpu/drm/cix/dptx/trilin_dptx.c b/drivers/gpu/drm/cix/dptx/trilin_dptx.c
+index b0f2984ce..693dd404b 100644
+--- a/drivers/gpu/drm/cix/dptx/trilin_dptx.c
++++ b/drivers/gpu/drm/cix/dptx/trilin_dptx.c
+@@ -349,7 +349,7 @@ static void trilin_dp_adjust_train(struct trilin_dp *dp,
+ 
+ static int trilin_dp_update_vs_emph_phy_config(struct trilin_dp *dp)
+ {
+-	int ret;
++	int ret = 0;
+ 	u8 train;
+ 	union phy_configure_opts opts = { 0 };
+ 	struct trilin_phy_t *phy = &dp->phy;
+diff --git a/drivers/gpu/drm/cix/dptx/trilin_drm_mst.c b/drivers/gpu/drm/cix/dptx/trilin_drm_mst.c
+index a4f38a67b..b4e80c7f7 100644
+--- a/drivers/gpu/drm/cix/dptx/trilin_drm_mst.c
++++ b/drivers/gpu/drm/cix/dptx/trilin_drm_mst.c
+@@ -11,7 +11,7 @@
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_simple_kms_helper.h>
+ #include <drm/drm_debugfs.h>
+-#include <drm/drm_fb_helper.h>
++#include <drm/clients/drm_fbdev_helper.h>
+ #include <drm/drm_file.h>
+ #include <drm/drm_print.h>
+ 
+diff --git a/drivers/gpu/drm/cix/linlon-dp/linlondp_cluster.c b/drivers/gpu/drm/cix/linlon-dp/linlondp_cluster.c
+index 49fed8f28..1af1ff291 100644
+--- a/drivers/gpu/drm/cix/linlon-dp/linlondp_cluster.c
++++ b/drivers/gpu/drm/cix/linlon-dp/linlondp_cluster.c
+@@ -46,7 +46,7 @@
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_connector.h>
+-#include <drm/drm_fb_helper.h>
++#include <drm/clients/drm_fbdev_helper.h>
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+ #include <drm/drm_fbdev_generic.h>
+ #elif LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
+@@ -233,7 +233,7 @@ static int linlondp_cluster_acpi_child_cb(struct acpi_device *child, void *data)
+ 	if (ctx->idx >= LINLONDP_MAX_CLUSTER_DPUS)
+ 		return -EINVAL;
+ 
+-	phys = acpi_get_first_physical_node(child);
++	phys = acpi_bus_get_primary_device(child);
+ 	if (!phys) {
+ 		dev_warn(ctx->cluster_dev,
+ 			 "ACPI cluster: skip child %s, no physical node (trimmed?)\n",
+@@ -321,7 +321,7 @@ static int linlondp_cluster_collect_dpus_acpi_paths(struct device *dev,
+ 			continue;
+ 		}
+ 
+-		phys = acpi_get_first_physical_node(adev);
++		phys = acpi_bus_get_primary_device(adev);
+ 		if (!phys) {
+ 			dev_warn(dev,
+ 				 "linlon-cluster: skip ACPI path \"%s\", no physical node (trimmed?)\n",
+diff --git a/drivers/gpu/drm/cix/linlon-dp/linlondp_crtc.c b/drivers/gpu/drm/cix/linlon-dp/linlondp_crtc.c
+index c86c1f889..0d0fcaafa 100644
+--- a/drivers/gpu/drm/cix/linlon-dp/linlondp_crtc.c
++++ b/drivers/gpu/drm/cix/linlon-dp/linlondp_crtc.c
+@@ -775,21 +775,19 @@ static const struct drm_crtc_helper_funcs linlondp_crtc_helper_funcs = {
+ 	.mode_fixup = linlondp_crtc_mode_fixup,
+ };
+ 
+-static void linlondp_crtc_reset(struct drm_crtc *crtc)
++static struct drm_crtc_state *
++linlondp_crtc_atomic_create_state(struct drm_crtc *crtc)
+ {
+ 	struct linlondp_crtc_state *state;
+ 
+-	if (crtc->state)
+-		__drm_atomic_helper_crtc_destroy_state(crtc->state);
++	state = kzalloc(sizeof(*state), GFP_KERNEL);
++	if (!state)
++		return NULL;
+ 
+-	kfree(to_kcrtc_st(crtc->state));
+-	crtc->state = NULL;
++	state->en_protected_mode = false;
++	__drm_atomic_helper_crtc_state_init(&state->base, crtc);
+ 
+-	state = kzalloc(sizeof(*state), GFP_KERNEL);
+-	if (state) {
+-		state->en_protected_mode = false;
+-		__drm_atomic_helper_crtc_reset(crtc, &state->base);
+-	}
++	return &state->base;
+ }
+ 
+ static struct drm_crtc_state *
+@@ -923,7 +921,7 @@ static const struct drm_crtc_funcs linlondp_crtc_funcs = {
+ 	.destroy = linlondp_crtc_destroy,
+ 	.set_config = drm_atomic_helper_set_config,
+ 	.page_flip = drm_atomic_helper_page_flip,
+-	.reset = linlondp_crtc_reset,
++	.atomic_create_state = linlondp_crtc_atomic_create_state,
+ 	.atomic_duplicate_state = linlondp_crtc_atomic_duplicate_state,
+ 	.atomic_destroy_state = linlondp_crtc_atomic_destroy_state,
+ 	.enable_vblank = linlondp_crtc_vblank_enable,
+diff --git a/drivers/gpu/drm/cix/linlon-dp/linlondp_drv.c b/drivers/gpu/drm/cix/linlon-dp/linlondp_drv.c
+index 9ee7f1845..a511a01af 100644
+--- a/drivers/gpu/drm/cix/linlon-dp/linlondp_drv.c
++++ b/drivers/gpu/drm/cix/linlon-dp/linlondp_drv.c
+@@ -12,7 +12,7 @@
+ #include <linux/component.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/aperture.h>
+-#include <drm/drm_fb_helper.h>
++#include <drm/clients/drm_fbdev_helper.h>
+ #include <drm/drm_module.h>
+ #include <drm/drm_of.h>
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+diff --git a/drivers/gpu/drm/cix/linlon-dp/linlondp_kms.c b/drivers/gpu/drm/cix/linlon-dp/linlondp_kms.c
+index 60128dfd1..5c2b57b5b 100644
+--- a/drivers/gpu/drm/cix/linlon-dp/linlondp_kms.c
++++ b/drivers/gpu/drm/cix/linlon-dp/linlondp_kms.c
+@@ -11,7 +11,7 @@
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_drv.h>
+-#include <drm/drm_fb_helper.h>
++#include <drm/clients/drm_fbdev_helper.h>
+ #include <drm/drm_fbdev_dma.h>
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
+diff --git a/drivers/gpu/drm/cix/linlon-dp/linlondp_plane.c b/drivers/gpu/drm/cix/linlon-dp/linlondp_plane.c
+index f6d443f7e..846ab07cb 100644
+--- a/drivers/gpu/drm/cix/linlon-dp/linlondp_plane.c
++++ b/drivers/gpu/drm/cix/linlon-dp/linlondp_plane.c
+@@ -169,19 +169,18 @@ static void linlondp_plane_destroy(struct drm_plane *plane)
+ 	kfree(to_kplane(plane));
+ }
+ 
+-static void linlondp_plane_reset(struct drm_plane *plane)
++static struct drm_plane_state *
++linlondp_plane_atomic_create_state(struct drm_plane *plane)
+ {
+ 	struct linlondp_plane_state *state;
+ 
+-	if (plane->state)
+-		__drm_atomic_helper_plane_destroy_state(plane->state);
++	state = kzalloc(sizeof(*state), GFP_KERNEL);
++	if (!state)
++		return NULL;
+ 
+-	kfree(plane->state);
+-	plane->state = NULL;
++	__drm_atomic_helper_plane_state_init(&state->base, plane);
+ 
+-	state = kzalloc(sizeof(*state), GFP_KERNEL);
+-	if (state)
+-		__drm_atomic_helper_plane_reset(plane, &state->base);
++	return &state->base;
+ }
+ 
+ static inline struct drm_property_blob *
+@@ -355,7 +354,7 @@ static const struct drm_plane_funcs linlondp_plane_funcs = {
+ 	.update_plane = drm_atomic_helper_update_plane,
+ 	.disable_plane = drm_atomic_helper_disable_plane,
+ 	.destroy = linlondp_plane_destroy,
+-	.reset = linlondp_plane_reset,
++	.atomic_create_state = linlondp_plane_atomic_create_state,
+ 	.atomic_duplicate_state = linlondp_plane_atomic_duplicate_state,
+ 	.atomic_destroy_state = linlondp_plane_atomic_destroy_state,
+ 	.atomic_get_property = linlondp_plane_atomic_get_property,
+diff --git a/drivers/gpu/drm/cix/linlon-dp/linlondp_pm.c b/drivers/gpu/drm/cix/linlon-dp/linlondp_pm.c
+index 2b266090e..f3b186c55 100644
+--- a/drivers/gpu/drm/cix/linlon-dp/linlondp_pm.c
++++ b/drivers/gpu/drm/cix/linlon-dp/linlondp_pm.c
+@@ -15,7 +15,7 @@
+ #include <drm/drm_connector.h>
+ #include <drm/drm_device.h>
+ #include <drm/drm_edid.h>
+-#include <drm/drm_fb_helper.h>
++#include <drm/clients/drm_fbdev_helper.h>
+ #include <drm/drm_modeset_helper.h>
+ #include <drm/drm_probe_helper.h>
+ 
+diff --git a/drivers/pci/controller/cadence/pci-sky1-cix.c b/drivers/pci/controller/cadence/pci-sky1-cix.c
+index cb54ee99e..6fb5e819d 100644
+--- a/drivers/pci/controller/cadence/pci-sky1-cix.c
++++ b/drivers/pci/controller/cadence/pci-sky1-cix.c
+@@ -1931,7 +1931,8 @@ static u32 sky1_phy_readl_phy_status(struct sky1_pcie *pcie, u32 reg)
+ 		base = pcie->rcsu_base + APP_OFFSET_STATUS_REG + STRAP_REG(40);
+ 		break;
+ 	default:
+-		break;
++		WARN_ON_ONCE(1);
++		return 0;
+ 	}
+ 
+ 	return readl_relaxed(base + reg);
+@@ -2081,6 +2082,7 @@ static int devm_acpi_pci_bridge_init(struct device *dev,
+ 
+ 	res = devm_pci_create_bus_range(dev);
+ 	if (!res) {
++		ret = -ENOMEM;
+ 		dev_err(dev, "acpi pci create bus range fail\n");
+ 		goto bus_err;
+ 	}
+diff --git a/drivers/phy/cix/phy-cix-pcie.c b/drivers/phy/cix/phy-cix-pcie.c
+index d55a434f7..d80efa691 100644
+--- a/drivers/phy/cix/phy-cix-pcie.c
++++ b/drivers/phy/cix/phy-cix-pcie.c
+@@ -359,6 +359,7 @@ static int pcie_phy_common_init(struct cix_pcie_phy *pcie_phy)
+ 		ret = regmap_multi_reg_write(pcie_phy->phy_regmap, pcie_x211, ARRAY_SIZE(pcie_x211));
+ 	} else {
+ 		dev_err(pcie_phy->dev, "Invalid Phy Config\n");
++		ret = -EINVAL;
+ 	}
+ 
+ 	if (ret) {
+diff --git a/drivers/pinctrl/cix/pinctrl-sky1-base.c b/drivers/pinctrl/cix/pinctrl-sky1-base.c
+index 7b557d5f7..cf03973ac 100644
+--- a/drivers/pinctrl/cix/pinctrl-sky1-base.c
++++ b/drivers/pinctrl/cix/pinctrl-sky1-base.c
+@@ -713,6 +713,7 @@ static int sky1_pinctrl_probe_acpi(struct platform_device *pdev,
+ 	}
+ 
+ 	return 0;
++}
+ 
+ int sky1_base_pinctrl_probe(struct platform_device *pdev,
+ 		      const struct sky1_pinctrl_soc_info *info)
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index e8b740511..b698dbee4 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -3752,7 +3752,7 @@ static int __genpd_dev_pm_attach_acpi(struct device *dev,
+ 
+ 	if (power_on) {
+ 		genpd_lock(pd);
+-		ret = genpd_power_on(pd, 0);
++		ret = genpd_power_on(pd, dev, 0);
+ 		genpd_unlock(pd);
+ 	}
+ 
+diff --git a/include/linux/mfd/syscon.h b/include/linux/mfd/syscon.h
+index 53f723ccf..843e4976c 100644
+--- a/include/linux/mfd/syscon.h
++++ b/include/linux/mfd/syscon.h
+@@ -78,7 +78,7 @@ static inline int of_syscon_register_regmap(struct device_node *np,
+ 	return -EOPNOTSUPP;
+ }
+ 
+-struct regmap *device_syscon_regmap_lookup_by_property(struct device *dev,
++static inline struct regmap *device_syscon_regmap_lookup_by_property(struct device *dev,
+ 					const char *property)
+ {
+ 	return ERR_PTR(-ENOTSUPP);
+diff --git a/sound/hda/controllers/cix-ipbloq.c b/sound/hda/controllers/cix-ipbloq.c
+index 3cedf2bd1..48c6f1933 100644
+--- a/sound/hda/controllers/cix-ipbloq.c
++++ b/sound/hda/controllers/cix-ipbloq.c
+@@ -408,7 +408,7 @@ static int cix_ipbloq_hda_probe(struct platform_device *pdev)
+ 		map = kcalloc(2, sizeof(*map), GFP_KERNEL);
+ 		if (!map) {
+ 			err = -ENOMEM;
+-			goto out_free_device;
++			return err;
+ 		}
+ 		map[0].cpu_start = CIX_HDA_DMA_CPU_START;
+ 		map[0].dma_start = CIX_HDA_DMA_DEV_START;
+diff --git a/sound/soc/cix/card-utils.c b/sound/soc/cix/card-utils.c
+index c19e6dc8f..aed8bec0a 100644
+--- a/sound/soc/cix/card-utils.c
++++ b/sound/soc/cix/card-utils.c
+@@ -170,6 +170,9 @@ static int dai_set_sysclk(struct snd_pcm_substream *substream,
+ 		} else if (sample_rate == 192000) {
+ 			mclk_fs = 256;
+ 			mclk_div = 0;
++		} else {
++			dev_err(rtd->dev, "unsupported sample rate %u", sample_rate);
++			return -EINVAL;
+ 		}
+ 
+ 		mclk_parent = link_info->clks[AUDIO_CLK0];
+@@ -189,6 +192,9 @@ static int dai_set_sysclk(struct snd_pcm_substream *substream,
+ 		} else if (sample_rate == 176400) {
+ 			mclk_fs = 256;
+ 			mclk_div = 0;
++		} else {
++			dev_err(rtd->dev, "unsupported sample rate %u", sample_rate);
++			return -EINVAL;
+ 		}
+ 
+ 		mclk_parent = link_info->clks[AUDIO_CLK2];

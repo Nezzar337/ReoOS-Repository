@@ -1,0 +1,24 @@
+From 85854d46af5a683efee455329b6747b9a5b60339 Mon Sep 17 00:00:00 2001
+From: ReoOS <build@local>
+Date: Thu, 24 Dec 2026 14:21:57 +0100
+Subject: [PATCH] drm/cix/linlon-dp: select DRM_CLIENT_SELECTION
+
+---
+ drivers/gpu/drm/cix/Kconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/gpu/drm/cix/Kconfig b/drivers/gpu/drm/cix/Kconfig
+index 5aebb80ea..8142b2e48 100644
+--- a/drivers/gpu/drm/cix/Kconfig
++++ b/drivers/gpu/drm/cix/Kconfig
+@@ -14,6 +14,7 @@ config DRM_LINLONDP
+ 	depends on COMMON_CLK
+ 	depends on DRM_CIX
+ 	select DRM_KMS_HELPER
++	select DRM_CLIENT_SELECTION
+ 	select DRM_GEM_DMA_HELPER
+ 	select VIDEOMODE_HELPERS
+ 	help
+-- 
+2.98.0
+

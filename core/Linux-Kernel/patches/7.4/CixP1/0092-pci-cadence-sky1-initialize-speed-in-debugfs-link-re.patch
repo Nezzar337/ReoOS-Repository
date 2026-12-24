@@ -1,0 +1,25 @@
+From e2bd13f8e8908374616d36eec0e9a3affecac6eb Mon Sep 17 00:00:00 2001
+From: ReoOS <build@local>
+Date: Thu, 24 Dec 2026 12:31:04 +0100
+Subject: [PATCH] pci: cadence: sky1: initialize speed in debugfs link retrain
+
+---
+ drivers/pci/controller/cadence/pci-sky1-debugfs.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/pci/controller/cadence/pci-sky1-debugfs.c b/drivers/pci/controller/cadence/pci-sky1-debugfs.c
+index ce9b8216f..a1a569c5d 100644
+--- a/drivers/pci/controller/cadence/pci-sky1-debugfs.c
++++ b/drivers/pci/controller/cadence/pci-sky1-debugfs.c
+@@ -935,7 +935,7 @@ static void sky1_pcie_set_speed_retrain(struct sky1_pcie *pcie)
+ 	u32 retries;
+ 	u32 val = 0;
+ 	u8 offset;
+-	char *speed;
++	char *speed = "unknown";
+ 
+ 	reg_base = pcie->reg_base + CDNS_PCIE_HPA_RP_BASE;
+ 	offset = cdns_pcie_find_capability(reg_base, PCI_CAP_ID_EXP);
+-- 
+2.98.0
+

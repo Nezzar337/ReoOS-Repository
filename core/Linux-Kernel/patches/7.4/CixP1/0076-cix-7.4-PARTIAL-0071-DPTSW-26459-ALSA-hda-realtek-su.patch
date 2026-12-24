@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ReoOS <build@local>
+Date: Thu, 24 Dec 2026 10:23:35 +0100
+Subject: [PATCH 76/89] cix(7.4-PARTIAL):
+ 0071-DPTSW-26459-ALSA-hda-realtek-suppress-auto-mic-on-CI.patch
+
+---
+ sound/hda/codecs/realtek/alc269.c | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/sound/hda/codecs/realtek/alc269.c b/sound/hda/codecs/realtek/alc269.c
+index e4e693475..f326b3ab1 100644
+--- a/sound/hda/codecs/realtek/alc269.c
++++ b/sound/hda/codecs/realtek/alc269.c
+@@ -3025,6 +3025,25 @@ static void alc256_fixup_chromebook(struct hda_codec *codec,
+ 	}
+ }
+ 
++/*
++ * CIX Sky1 boards (EVB / Orion O6 / ORAPI 6P) share a codec SSID and rely on
++ * UCM profiles that reference the generic parser's input mux
++ * ("Input Source" / "Capture Source"). The parser's auto-mic heuristic would
++ * otherwise force a single ADC and suppress that mux (see
++ * check_auto_mic_availability() in generic.c). Disable it so the codec
++ * topology matches the 6.6 BSP driver, which set suppress_auto_mic for all
++ * CIX boards via the 0x10EC129E SSID quirk (alc_fixup_cix_phecda).
++ */
++static void alc256_fixup_cix_sky1_no_auto_mic(struct hda_codec *codec,
++					      const struct hda_fixup *fix,
++					      int action)
++{
++	struct alc_spec *spec = codec->spec;
++
++	if (action == HDA_FIXUP_ACT_PRE_PROBE)
++		spec->gen.suppress_auto_mic = true;
++}
++
+ static void alc_fixup_disable_mic_vref(struct hda_codec *codec,
+ 				  const struct hda_fixup *fix, int action)
+ {
+@@ -7641,6 +7660,8 @@ static const struct hda_fixup alc269_fixups[] = {
+ 	[ALC256_FIXUP_CIX_SKY1_EVB_COEF] = {
+ 		.type = HDA_FIXUP_VERBS,
+ 		.v.verbs = alc256_cix_evb_init_verbs,
++		.chained = true,
++		.chain_id = ALC256_FIXUP_CIX_SKY1_NO_AUTO_MIC
+ 	},
+ 	[ALC256_FIXUP_CIX_SKY1_ORION_O6] = {
+ 		.type = HDA_FIXUP_PINS,
+@@ -7663,6 +7684,8 @@ static const struct hda_fixup alc269_fixups[] = {
+ 	[ALC256_FIXUP_CIX_SKY1_ORION_O6_COEF] = {
+ 		.type = HDA_FIXUP_VERBS,
+ 		.v.verbs = alc256_cix_orion_o6_init_verbs,
++		.chained = true,
++		.chain_id = ALC256_FIXUP_CIX_SKY1_NO_AUTO_MIC
+ 	},
+ 	[ALC269_FIXUP_CIX_SKY1_ORAPI_6P] = {
+ 		.type = HDA_FIXUP_PINS,
+@@ -7690,7 +7713,13 @@ static const struct hda_fixup alc269_fixups[] = {
+ 	},
+ 	[ALC269_FIXUP_CIX_SKY1_ORAPI_6P_AMP] = {
+ 		.type = HDA_FIXUP_FUNC,
+-		.v.func = alc269_cix_orapi_6p_amp_fixup
++		.v.func = alc269_cix_orapi_6p_amp_fixup,
++		.chained = true,
++		.chain_id = ALC256_FIXUP_CIX_SKY1_NO_AUTO_MIC
++	},
++	[ALC256_FIXUP_CIX_SKY1_NO_AUTO_MIC] = {
++		.type = HDA_FIXUP_FUNC,
++		.v.func = alc256_fixup_cix_sky1_no_auto_mic
+ 	}
+ };
+ 
