@@ -1,0 +1,49 @@
+ReoAPI = 2
+
+[Package]
+Name = "kmod"
+Vendor = "Linux Kernel Organization"
+Version = "{Version}"
+License = "LGPL-2.1-or-later AND GPL-2.0-or-later"
+Description = "Linux kernel module handling library and tools"
+Homepage = "https://git.kernel.org/pub/scm/utils/kernel/kmod/kmod.git"
+PURL = "pkg:generic/kmod"
+Targets = ["Zenv2"]
+
+[Source]
+URL = "https://www.kernel.org/pub/linux/utils/kernel/kmod/kmod-{Version}.tar.xz"
+Hash = "blake3:<pending>"
+
+[Update]
+Delay = 7
+BypassDelayOnSecurity = true
+
+[Dependencies]
+Build = ["meson", "ninja", "pkg-config", "clang", "lld", "scdoc", "zstd", "xz", "zlib", "openssl"]
+Runtime = ["glibc", "zstd", "xz", "zlib", "openssl"]
+
+[Build]
+Builder = "meson"
+Compiler = "clang"
+SCCache = true
+MesonOptions = [
+    "--sbindir=bin",
+    "-Dmoduledir=/usr/lib/modules",
+    "-Dzstd=enabled",
+    "-Dxz=enabled",
+    "-Dzlib=enabled",
+    "-Dopenssl=enabled",
+    "-Dmanpages=true",
+    "-Ddocs=false",
+    "-Dbuild-tests=false",
+]
+
+[Install]
+[[Install.Entry]]
+Type = "Directory"
+BuildOutput = "staged/usr"
+Destination = "/usr"
+
+[Debug]
+Symbols = "none"
+Strip = true

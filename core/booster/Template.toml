@@ -1,0 +1,80 @@
+ReoAPI = 2
+
+[Package]
+Name = "booster"
+Vendor = "Anatol Pomozov"
+Version = "{Version}"
+License = "MIT"
+Description = "Fast and secure initramfs generator"
+Homepage = "https://github.com/anatol/booster"
+PURL = "pkg:github/anatol/booster"
+Provides = ["Initramfs-Generator"]
+Targets = ["Zenv2"]
+
+[Source]
+URL = "https://github.com/anatol/booster/archive/refs/tags/{Version}.tar.gz"
+Hash = "blake3:<pending>"
+
+[Update]
+Delay = 7
+BypassDelayOnSecurity = true
+
+[Update.Watch]
+Primary = "github-releases"
+Repo = "anatol/booster"
+
+[Dependencies]
+Build = ["go", "clang", "lld", "libfido2"]
+Runtime = ["glibc", "libfido2"]
+
+[Build]
+Builder = "go"
+Compiler = "clang"
+
+[[Build.GoBuild]]
+Dir = "generator"
+Output = "generator/generator"
+BuildMode = "pie"
+CgoEnabled = true
+LDFlags = "-linkmode external -extldflags \"{LDFlags}\""
+
+[[Build.GoBuild]]
+Dir = "init"
+Output = "init/init"
+CgoEnabled = true
+
+[[Build.GoBuild]]
+Dir = "init/fido2plugin"
+Output = "init/fido2plugin.so"
+BuildMode = "plugin"
+CgoEnabled = true
+
+[Install]
+[[Install.Entry]]
+Type = "Executable"
+BuildOutput = "generator/generator"
+Destination = "/usr/bin/booster"
+
+[[Install.Entry]]
+Type = "Executable"
+BuildOutput = "init/init"
+Destination = "/usr/lib/booster/init"
+
+[[Install.Entry]]
+Type = "Executable"
+BuildOutput = "init/fido2plugin.so"
+Destination = "/usr/lib/booster/fido2plugin.so"
+
+[[Install.Entry]]
+Type = "Executable"
+BuildOutput = "packaging/common/50-booster.install"
+Destination = "/usr/lib/kernel/install.d/50-booster.install"
+
+[[Install.Entry]]
+Type = "File"
+BuildOutput = "contrib/completion/bash"
+Destination = "/usr/share/bash-completion/completions/booster"
+
+[Debug]
+Symbols = "none"
+Strip = false
