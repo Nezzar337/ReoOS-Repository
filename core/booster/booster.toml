@@ -28,7 +28,9 @@ Delay = 7
 BypassDelayOnSecurity = true
 
 [Update.Watch]
-Primary = "github-releases"
+Primary = "anitya"
+AnityaID = 369295
+Fallback = "github-releases"
 Repo = "anatol/booster"
 
 [Dependencies]

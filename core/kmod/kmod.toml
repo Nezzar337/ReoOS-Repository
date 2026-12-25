@@ -20,6 +20,10 @@ Hash = "blake3:397f4ddfd44f6bbfb5a0548361b07e9fb35689f0b80fcf0e13dbbf8a85b20545"
 Delay = 7
 BypassDelayOnSecurity = true
 
+[Update.Watch]
+Primary = "anitya"
+AnityaID = 1517
+
 [Dependencies]
 Build = ["meson", "ninja", "pkg-config", "clang", "lld", "scdoc", "zstd", "xz", "zlib", "openssl"]
 Runtime = ["glibc", "zstd", "xz", "zlib", "openssl"]
