@@ -1,0 +1,14 @@
+--- a/packaging/common/50-booster.install
++++ b/packaging/common/50-booster.install
+@@ -21,9 +21,9 @@
+ if [[ -f "$existing_image" ]]; then
+     # we found an initrd at the same place as the kernel
+     # use this and don't generate a new one
+-    [[ "$KERNEL_INSTALL_VERBOSE" == 1 ]] && printf "Thres is an initrd image at the same place as the kernel, skipping generating a new one"
++    [[ "$KERNEL_INSTALL_VERBOSE" == 1 ]] && printf "There is an initrd image at the same place as the kernel, skipping generating a new one\n"
+     cp --reflink=auto --no-preserve=ownership "$existing_image" "$output_path"
+-    chmod 0600 "$KERNEL_INSTALL_STAGING_AREA/$IMAGE"
++    chmod 0600 "$output_path"
+     exit 0
+ fi
+ 
