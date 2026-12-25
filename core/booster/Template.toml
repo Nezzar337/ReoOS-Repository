@@ -15,6 +15,12 @@ Targets = ["Zenv2"]
 URL = "https://github.com/anatol/booster/archive/refs/tags/{Version}.tar.gz"
 Hash = "blake3:<pending>"
 
+[[Source.Extra]]
+URL = "https://github.com/Nezzar337/ReoOS-Repository/archive/refs/tags/booster-0.13-r1.tar.gz"
+PlaceAt = "reo-booster"
+Extract = true
+Hash = "blake3:<pending>"
+
 [Update]
 Delay = 7
 BypassDelayOnSecurity = true
@@ -24,30 +30,24 @@ Primary = "github-releases"
 Repo = "anatol/booster"
 
 [Dependencies]
-Build = ["go", "clang", "lld", "libfido2"]
-Runtime = ["glibc", "libfido2"]
+Build = ["go"]
+Runtime = []
 
 [Build]
 Builder = "go"
-Compiler = "clang"
+Patches = ["reo-booster/core/booster/patches/0.13"]
 
 [[Build.GoBuild]]
 Dir = "generator"
 Output = "generator/generator"
-BuildMode = "pie"
-CgoEnabled = true
-LDFlags = "-linkmode external -extldflags \"{LDFlags}\""
+CgoEnabled = false
+LDFlags = "-s -w"
 
 [[Build.GoBuild]]
 Dir = "init"
 Output = "init/init"
-CgoEnabled = true
-
-[[Build.GoBuild]]
-Dir = "init/fido2plugin"
-Output = "init/fido2plugin.so"
-BuildMode = "plugin"
-CgoEnabled = true
+CgoEnabled = false
+LDFlags = "-s -w"
 
 [Install]
 [[Install.Entry]]
@@ -59,11 +59,6 @@ Destination = "/usr/bin/booster"
 Type = "Executable"
 BuildOutput = "init/init"
 Destination = "/usr/lib/booster/init"
-
-[[Install.Entry]]
-Type = "Executable"
-BuildOutput = "init/fido2plugin.so"
-Destination = "/usr/lib/booster/fido2plugin.so"
 
 [[Install.Entry]]
 Type = "Executable"
