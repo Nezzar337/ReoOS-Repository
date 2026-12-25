@@ -17,7 +17,7 @@ URL = "https://cdn.kernel.org/pub/linux/kernel/v{Major}.x/linux-{Version}.tar.xz
 Hash = "blake3:<pending>"
 
 [[Source.Extra]]
-URL = "https://github.com/Nezzar337/ReoOS-Repository/archive/refs/tags/kernel-7.4.0-r1.tar.gz"
+URL = "https://github.com/Nezzar337/ReoOS-Repository/archive/refs/tags/kernel-7.4.0-r2.tar.gz"
 PlaceAt = "reo-kernel"
 Extract = true
 Hash = "blake3:<pending>"
