@@ -1,0 +1,11 @@
+--- a/packaging/common/50-booster.install
++++ b/packaging/common/50-booster.install
+@@ -16,7 +16,7 @@
+     exit 0
+ fi
+ 
+-existing_image="$KERNEL_IMAGE%/*}/initrd"
++existing_image="${KERNEL_IMAGE%/*}/initrd"
+ output_path="$KERNEL_INSTALL_STAGING_AREA/initrd"
+ if [[ -f "$existing_image" ]]; then
+     # we found an initrd at the same place as the kernel
